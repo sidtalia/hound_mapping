@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Rosbag -> dora: publishes the inputs hound_mapping needs, as the self-describing messages mapping_dora_node.cpp reads.
+
+  depth_<camera>   camera_frame  depth float32 [H,W] metres (16UC1 mm -> m, like the ROS node), intrinsics f64 [3,3] from the latest camera_info
+  lidar            lidar_scan    points f32 [N,3], time f32 [N] (PointCloud2 fields x, y, z and time, t or timestamp, as the ROS node)
+  odometry         odometry      pose f64 [7] = x y z qw qx qy qz
+  static_tf        static_tf     all transforms seen so far, re-sent when one changes
+  map_clear, save_layer_cake    trigger (empty body) when bag time reaches start + clear_at_s / save_at_s (tests only)
+  clock            clock         stamp_ns = bag time reached, CLOCK_HZ times per second of wall time (like ros2 bag play --clock, 40 Hz)
+
+Stamps are the message header stamps (stamp_ns, exact). Messages leave in bag-time order at `speed` x real time
+(drive it with a dora timer tick). Config: JSON file named by $HOUND_BAG_SOURCE_CONFIG:
+  {"bag": dir, "cameras": ["camera_front", ...], "lidar_topic": "/livox/cloud", "odom_topic": "/ekf/odometry",
+   "speed": 1.0, "start_s": 0, "duration_s": 0}
+"""
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+from dora import Node
+from rosbags.highlevel import AnyReader
+
+from perception_models.dora_io import encode
+
+cfg = json.load(open(os.environ["HOUND_BAG_SOURCE_CONFIG"]))
+CAMS = list(cfg["cameras"])
+LIDAR, ODOM = cfg.get("lidar_topic", "/livox/cloud"), cfg.get("odom_topic", "/ekf/odometry")
+SPEED = float(cfg.get("speed", 1.0))
+CLOCK_HZ = float(cfg.get("clock_hz", 40.0))
+BAG_START = None  # bag start time (ns), set when the reader opens
+
+
+def stamp_ns(h):
+    return int(h.stamp.sec) * 1_000_000_000 + int(h.stamp.nanosec)
+
+
+def depth_m(m):
+    if m.encoding == "16UC1":
+        raw = np.frombuffer(m.data, dtype=np.uint16).reshape(m.height, m.step // 2)[:, : m.width]
+        return np.ascontiguousarray(raw.astype(np.float32) * np.float32(0.001))  # 0 stays 0
+    if m.encoding == "32FC1":
+        return np.ascontiguousarray(np.frombuffer(m.data, dtype=np.float32).reshape(m.height, m.step // 4)[:, : m.width])
+    raise ValueError(f"depth encoding {m.encoding}")
+
+
+def cloud(m):
+    f = {x.name: x.offset for x in m.fields}
+    n = m.width * m.height
+    buf = np.frombuffer(m.data, dtype=np.uint8).reshape(n, m.point_step)
+    col = lambda name: np.ascontiguousarray(buf[:, f[name] : f[name] + 4]).view("<f4")[:, 0]
+    pts = np.stack([col("x"), col("y"), col("z")], 1).astype(np.float32)
+    tf = next((k for k in ("time", "t", "timestamp") if k in f), None)  # same preference as the ROS node's cloudToNvblox
+    return pts, (col(tf).astype(np.float32) if tf else None)
+
+
+def build_stream():
+    topics = {LIDAR: "lidar", ODOM: "odom", "/tf_static": "tf"}
+    for c in CAMS:
+        topics[f"/{c}/depth/image_rect_raw"] = ("depth", c)
+        topics[f"/{c}/depth/camera_info"] = ("info", c)
+    global BAG_START
+    r = AnyReader([Path(cfg["bag"])])
+    r.open()
+    conns = [c for c in r.connections if c.topic in topics]
+    missing = set(topics) - {c.topic for c in conns}
+    if missing:
+        raise RuntimeError(f"topics not in bag: {sorted(missing)}")
+    BAG_START = r.start_time
+    t_first = r.start_time + int(float(cfg.get("start_s", 0)) * 1e9)
+    t_last = t_first + int(float(cfg["duration_s"]) * 1e9) if cfg.get("duration_s") else r.end_time
+    for c, t, raw in r.messages(connections=conns, start=t_first, stop=t_last):
+        yield t, topics[c.topic], r.deserialize(raw, c.msgtype)
+    r.close()
+
+
+node = Node()
+stream, nxt = build_stream(), None
+infos, tfs = {}, {}
+t_bag0, t_wall0, sent, done = None, None, {}, False
+last_clock = 0.0
+triggers = None  # [(bag time ns, output id)], built once the bag is open
+
+
+def send(out_id, type_name, body):
+    node.send_output(out_id, encode(type_name, body))
+    sent[out_id] = sent.get(out_id, 0) + 1
+
+
+def emit(kind, m):
+    if kind == "odom":
+        p, q = m.pose.pose.position, m.pose.pose.orientation
+        send("odometry", "odometry", {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id,
+                                      "pose": np.array([p.x, p.y, p.z, q.w, q.x, q.y, q.z], np.float64)})
+    elif kind == "lidar":
+        pts, tm = cloud(m)
+        body = {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id, "points": pts}
+        if tm is not None:
+            body["time"] = tm
+        send("lidar", "lidar_scan", body)
+    elif kind == "tf":
+        changed = False
+        for t in m.transforms:
+            tr, ro = t.transform.translation, t.transform.rotation
+            pose = (tr.x, tr.y, tr.z, ro.w, ro.x, ro.y, ro.z)
+            if tfs.get(t.child_frame_id) != (t.header.frame_id, pose):
+                tfs[t.child_frame_id] = (t.header.frame_id, pose)
+                changed = True
+        if changed:
+            send("static_tf", "static_tf", {"transforms": [{"parent": p, "child": c, "pose": np.array(pose, np.float64)} for c, (p, pose) in tfs.items()]})
+    elif kind[0] == "info":
+        infos[kind[1]] = np.array(m.k, np.float64).reshape(3, 3)
+    elif kind[0] == "depth":
+        cam = kind[1]
+        if cam not in infos:
+            return  # no camera_info yet
+        send(f"depth_{cam}", "camera_frame", {"name": cam, "stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header),
+                                              "frame_id": m.header.frame_id, "depth": depth_m(m), "intrinsics": infos[cam]})
+
+
+time.sleep(float(cfg.get("start_delay_s", 0)))  # let the node finish start-up (the prior BEV load takes ~40 s)
+for ev in node:
+    if ev is None or ev.get("type") == "STOP":
+        break
+    if done:
+        time.sleep(1.0)  # let the last messages drain, then exit: the graph ends when the source ends
+        break
+    if ev["type"] != "INPUT":
+        continue
+    while True:
+        if nxt is None:
+            nxt = next(stream, None)
+            if nxt is None:
+                done = True
+                print("BAG_SOURCE_DONE", sent, flush=True)
+                break
+        t, kind, m = nxt
+        if t_bag0 is None:
+            t_bag0, t_wall0 = t, time.perf_counter()
+        if (t - t_bag0) * 1e-9 / SPEED > time.perf_counter() - t_wall0:
+            break
+        emit(kind, m)
+        nxt = None
+    if t_bag0 is not None and not done and time.perf_counter() - last_clock >= 1.0 / CLOCK_HZ:
+        last_clock = time.perf_counter()
+        send("clock", "clock", {"stamp_ns": t_bag0 + int((last_clock - t_wall0) * 1e9 * SPEED)})
+    if t_bag0 is not None and not done:
+        if triggers is None:
+            base = BAG_START + int(float(cfg.get("start_s", 0)) * 1e9)
+            triggers = sorted([(base + int(float(s) * 1e9), "map_clear") for s in cfg.get("clear_at_s", [])] +
+                              [(base + int(float(s) * 1e9), "save_layer_cake") for s in cfg.get("save_at_s", [])])
+        now_bag = t_bag0 + int((time.perf_counter() - t_wall0) * 1e9 * SPEED)
+        while triggers and triggers[0][0] <= now_bag:
+            _, out_id = triggers.pop(0)
+            send(out_id, "trigger", {"bag_ns": now_bag})
+            print("TRIGGER", out_id, now_bag, flush=True)
