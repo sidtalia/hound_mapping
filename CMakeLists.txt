@@ -105,6 +105,37 @@ target_link_libraries(layercake_to_bev
 )
 target_compile_features(layercake_to_bev PUBLIC cxx_std_17)
 
+# Optional dora node (no ROS at runtime). Needs the dora C++ node API and Arrow; see dora/README.md.
+#   colcon build --packages-select hound_mapping --cmake-args -DHOUND_DORA_ROOT=<dora checkout, cargo build -p dora-node-api-cxx --release done> -DHOUND_ARROW_DIR=<dir with include/ and libarrow.so.*>
+if(HOUND_DORA_ROOT)
+  find_package(yaml-cpp REQUIRED)
+  set(HOUND_DORA_BRIDGE ${HOUND_DORA_ROOT}/target/cxxbridge/dora-node-api-cxx/install)
+  file(GLOB HOUND_ARROW_LIB ${HOUND_ARROW_DIR}/libarrow.so.[0-9]*)
+  if(NOT HOUND_ARROW_LIB)
+    message(FATAL_ERROR "HOUND_ARROW_DIR: no libarrow.so.* in '${HOUND_ARROW_DIR}'")
+  endif()
+  list(GET HOUND_ARROW_LIB 0 HOUND_ARROW_LIB)
+  add_executable(hound_mapping_dora
+    dora/mapping_dora_node.cpp
+    ${HOUND_DORA_BRIDGE}/dora-node-api.cc
+  )
+  target_include_directories(hound_mapping_dora PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/dora ${HOUND_DORA_BRIDGE} ${HOUND_ARROW_DIR}/include)
+  target_link_libraries(hound_mapping_dora
+    hound_mapping_core
+    nvblox::nvblox_lib
+    ${OpenCV_LIBS}
+    glog::glog
+    yaml-cpp
+    ${HOUND_DORA_ROOT}/target/release/libdora_node_api_cxx.a
+    ${HOUND_ARROW_LIB}
+    pthread dl z
+  )
+  set_target_properties(hound_mapping_dora PROPERTIES BUILD_RPATH ${HOUND_ARROW_DIR} INSTALL_RPATH ${HOUND_ARROW_DIR})
+  target_compile_features(hound_mapping_dora PUBLIC cxx_std_17)
+  install(TARGETS hound_mapping_dora RUNTIME DESTINATION lib/${PROJECT_NAME})
+endif()
+
 install(TARGETS
   hound_mapping_core mapping_node smoke_rail_mapper layercake_to_mesh_node
   layercake_to_bev
