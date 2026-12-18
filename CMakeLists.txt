@@ -34,6 +34,8 @@ add_library(hound_mapping_core
   src/prior_bev_gpu.cpp
   src/lethal_overlay_gpu.cpp
   cuda/tsdf_color_to_bev.cu
+  cuda/soft_appearance_integrator.cu
+  cuda/soft_feature_map.cu
 )
 target_include_directories(hound_mapping_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -96,6 +98,12 @@ target_link_libraries(layercake_to_mesh_node
 )
 target_compile_features(layercake_to_mesh_node PUBLIC cxx_std_17)
 
+# Pre-run check: soft feature layer equals nvblox FeatureLayer (first 8 channels), BEV readout.
+add_executable(soft_feature_check self_test/soft_feature_check.cu)
+target_link_libraries(soft_feature_check hound_mapping_core nvblox::nvblox_lib)
+set_target_properties(soft_feature_check PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "87")
+target_compile_options(soft_feature_check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+
 add_executable(layercake_to_bev src/layercake_to_bev.cpp)
 target_link_libraries(layercake_to_bev
   hound_mapping_core
@@ -138,7 +146,7 @@ endif()
 
 install(TARGETS
   hound_mapping_core mapping_node smoke_rail_mapper layercake_to_mesh_node
-  layercake_to_bev
+  layercake_to_bev soft_feature_check
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}
