@@ -18,6 +18,7 @@ limitations under the License.
 // whose headers match the installed ros-jazzy-nvblox-ros 4.4.0. Changes are marked "hound_mapping:".
 #include "hound_mapping/soft_feature_map.hpp"
 #include "nvblox/core/array.h"
+#include "nvblox/gpu_hash/internal/cuda/gpu_indexing.cuh"  // hound_mapping: getBlockPtr for the GPU band check
 #include "nvblox/integrators/internal/cuda/impl/projective_integrator_impl.cuh"
 #include "nvblox/integrators/internal/cuda/projective_integrators_common.cuh"
 #include "nvblox/integrators/internal/integrators_common.h"
@@ -381,19 +382,25 @@ ProjectiveAppearanceIntegrator<LayerType>::getAppearanceUpdateFunctorOnDevice(
                                              *this->cuda_stream_);
 }
 
+// hound_mapping: the band check looks the TSDF blocks up in the layer's GPU hash (GPULayerView) inside the
+// kernel. nvblox does checks 1 (allocated?) and the pointer gather on the CPU hash, block by block, then copies
+// the pointers to the GPU. Same result (the GPU hash mirrors the CPU hash after the flush in getGpuLayerView).
 __global__ void houndSoftCheckBlocksInTruncationBand(
-    const VoxelBlock<TsdfVoxel>** block_device_ptrs,
-    const float truncation_distance_m,
-    bool* contains_truncation_band_device_ptr) {
-  // A single thread in each block initializes the output to 0
+    const Index3DDeviceHashMapType<TsdfBlock> tsdf_hash, const Index3D* block_indices,
+    const float truncation_distance_m, bool* contains_truncation_band_device_ptr) {
+  __shared__ const TsdfBlock* block;
+  // A single thread in each block looks the block up and initializes the output to 0
   if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    block = getBlockPtr<TsdfVoxel>(tsdf_hash, block_indices[blockIdx.x]);
     contains_truncation_band_device_ptr[blockIdx.x] = 0;
   }
   __syncthreads();
+  if (block == nullptr) {
+    return;  // not allocated in the TSDF (nvblox's check 1)
+  }
 
   // Get the Voxel we'll check in this thread
-  const TsdfVoxel voxel = block_device_ptrs[blockIdx.x]
-                              ->voxels[threadIdx.z][threadIdx.y][threadIdx.x];
+  const TsdfVoxel voxel = block->voxels[threadIdx.z][threadIdx.y][threadIdx.x];
 
   // If this voxel in the truncation band, write the flag to say that the
   // block should be processed. NOTE(alexmillane): There will be collision on
@@ -412,58 +419,41 @@ std::vector<Index3D>
 ProjectiveAppearanceIntegrator<LayerType>::reduceBlocksToThoseInTruncationBand(
     const std::vector<Index3D>& block_indices, const TsdfLayer& tsdf_layer,
     const float truncation_distance_m) {
-  // Check 1) Are the blocks allocated
-  // - performed on the CPU because the hash-map is on the CPU
-  std::vector<Index3D> block_indices_check_1;
-  block_indices_check_1.reserve(block_indices.size());
-  for (const Index3D& block_idx : block_indices) {
-    if (tsdf_layer.isBlockAllocated(block_idx)) {
-      block_indices_check_1.push_back(block_idx);
-    }
+  if (block_indices.empty()) {
+    return {};
   }
-
-  if (block_indices_check_1.empty()) {
-    return block_indices_check_1;
-  }
-
-  // Check 2) Does each of the blocks have a voxel within the truncation band
-  // - performed on the GPU because the blocks are there
-  // Get the blocks we need to check
-  std::vector<const TsdfBlock*> block_ptrs =
-      getBlockPtrsFromIndices(block_indices_check_1, tsdf_layer);
-
-  const size_t num_blocks = block_ptrs.size();
+  // hound_mapping: index buffers live here, not in the class (its definition is the installed nvblox header).
+  // shortcut: shared by all soft integrators in the process; safe while each is used from one thread at a time.
+  // Never freed, so no CUDA call runs during static destruction at exit.
+  static host_vector<Index3D>& indices_host = *new host_vector<Index3D>();
+  static device_vector<Index3D>& indices_device = *new device_vector<Index3D>();
+  const size_t num_blocks = block_indices.size();
 
   // Expand the buffers when needed
-  if (num_blocks > this->truncation_band_block_ptrs_device_.capacity()) {
+  if (num_blocks > this->block_in_truncation_band_device_.capacity()) {
     constexpr float kBufferExpansionFactor = 1.5f;
     const int new_size = static_cast<int>(kBufferExpansionFactor * num_blocks);
-    truncation_band_block_ptrs_host_.reserveAsync(new_size,
-                                                  *this->cuda_stream_);
-    truncation_band_block_ptrs_device_.reserveAsync(new_size,
-                                                    *this->cuda_stream_);
     block_in_truncation_band_device_.reserveAsync(new_size,
                                                   *this->cuda_stream_);
     block_in_truncation_band_host_.reserveAsync(new_size, *this->cuda_stream_);
   }
 
-  // Host -> Device
-  truncation_band_block_ptrs_host_.copyFromAsync(block_ptrs,
-                                                 *this->cuda_stream_);
-  truncation_band_block_ptrs_device_.copyFromAsync(
-      truncation_band_block_ptrs_host_, *this->cuda_stream_);
+  // Host -> Device: every block index in view
+  indices_host.copyFromAsync(block_indices, *this->cuda_stream_);
+  indices_device.copyFromAsync(indices_host, *this->cuda_stream_);
 
   // Prepare output space
   block_in_truncation_band_device_.resizeAsync(num_blocks, *this->cuda_stream_);
 
-  // Do the check on GPU
-  // Kernel call - One ThreadBlock launched per VoxelBlock
+  // Do both checks on GPU
+  // Kernel call - One ThreadBlock launched per block index
+  const auto tsdf_hash = tsdf_layer.getGpuLayerView(*this->cuda_stream_).getHash().impl_;
   constexpr int kVoxelsPerSide = VoxelBlock<bool>::kVoxelsPerSide;
   const dim3 kThreadsPerBlock(kVoxelsPerSide, kVoxelsPerSide, kVoxelsPerSide);
   const int num_thread_blocks = num_blocks;
   // clang-format off
   houndSoftCheckBlocksInTruncationBand<<<num_thread_blocks, kThreadsPerBlock, 0, *this->cuda_stream_>>>(
-      truncation_band_block_ptrs_device_.data(),
+      tsdf_hash, indices_device.data(),
       truncation_distance_m,
       block_in_truncation_band_device_.data());
   // clang-format on
@@ -476,10 +466,10 @@ ProjectiveAppearanceIntegrator<LayerType>::reduceBlocksToThoseInTruncationBand(
 
   // Filter the indices using the result
   std::vector<Index3D> block_indices_check_2;
-  block_indices_check_2.reserve(block_indices_check_1.size());
-  for (size_t i = 0; i < block_indices_check_1.size(); i++) {
+  block_indices_check_2.reserve(num_blocks);
+  for (size_t i = 0; i < num_blocks; i++) {
     if (block_in_truncation_band_host_[i] == true) {
-      block_indices_check_2.push_back(block_indices_check_1[i]);
+      block_indices_check_2.push_back(block_indices[i]);
     }
   }
 
