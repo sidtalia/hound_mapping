@@ -19,10 +19,12 @@ Stamps are integer nanoseconds in `stamp_ns`.
 | `clock` | `clock` | `stamp_ns`. Optional. Same role as `/clock` with `use_sim_time`: the stamp of a map from a drain that integrated nothing. Not connected: the system clock. |
 | `map_clear` | any | Empties the TSDF. |
 | `save_layer_cake` | any | Saves the LayerCake to `layer_cake_path`, and the `<stem>.map_odom.yaml` sidecar if `save_map_odom_tf`. |
+| `soft_maps` | `soft_maps` | From `dora_yoloe`: `channels` (prompt per channel), `prompt_version`, `cameras`: list of `{name, stamp (s), maps f16[C,H,W], K f64[3,3]}`. Only with `use_soft_maps: true`. |
 
 | Output id | Type | Body |
 |---|---|---|
 | `local_map` | `local_map` | `stamp_ns`, `frame_id`, `resolution`, `width`, `height`, `origin f64[3]`, `elevation f32[H,W]`, `costmap f32[H,W]` |
+| `feature_map` | `feature_map` | Same grid and stamp as `local_map`, after soft maps arrived: `channels`, `floor f16[C,H,W]`, `column_max f16[C,H,W]`, `weight f16[H,W]` |
 
 The metadata of `local_map` holds the timings: `integrate_ms bev_ms inpaint_ms slope_ms colorize_ms loop1_ms loop2_ms serialize_ms`.
 
@@ -31,6 +33,33 @@ The metadata of `local_map` holds the timings: `integrate_ms bev_ms inpaint_ms s
 A YAML file in `$HOUND_MAPPING_CONFIG` (or `argv[1]`). The keys are the ROS parameter names.
 A `ros2 param dump` file or the `--params-file` file of the launch works as is.
 Input ids come from `camera_names`: camera `camera_front` reads `depth_camera_front`.
+
+## Soft-map feature layer (dora only)
+
+With `use_soft_maps: true`, the node fuses the YOLOE soft maps (up to 8 channels) onto the TSDF surface, as nvblox fuses color.
+`SoftFeatureMap` (`include/hound_mapping/soft_feature_map.hpp`) holds the layer: 8 float16 channels and a weight per voxel.
+Its integrator is a copy of the nvblox appearance integrator, for this voxel type (`cuda/soft_appearance_integrator.cu`).
+The ROS node and `MapperCore` do not use it.
+
+- Order in a drain: depth, lidar, then soft maps. Each camera of `camera_names` integrates its latest soft map once per stamp.
+- Frame: `soft_frame_template` (default `{name}_color_optical_frame`). The camera model is the grid `K` from YOLOE.
+- Integrator settings: the camera's color settings, except `soft_sphere_tracing_ray_subsampling_factor` (default 1). nvblox needs the grid rows and columns to divide by it, and the YOLOE grid has 90 rows.
+- A new prompt list (`prompt_version` or `channels` change) empties the soft layer.
+- `map_clear` and the radius clear also clear the soft layer.
+- `feature_map.floor`: the features of the closest weighted voxel around the BEV floor (cell centre, elevation before inpaint).
+- `feature_map.column_max`: the per-channel maximum over the weighted voxels of the cell column, from `elev_z_min_rel` to `elev_z_max_rel`. The floor is the top surface of the column, so this maximum also covers wall and tree faces below it.
+- `feature_map.weight`: the weight of the floor voxel. 0 means no feature at the floor.
+
+To look at the features on the elevation map, save frames and open the viewer (inside the container):
+
+```bash
+dora/run_bag_dora.sh NAME SOFT=1 SPEED=0.25 DELAY_S=40 SAVE_EVERY_S=100000 FEATURE_SAVE_EVERY_S=0.5 OUT_ROOT=/root/colcon_ws/hound_mapping_dora_runs/viz
+python3 dora/view_feature_maps.py /root/colcon_ws/hound_mapping_dora_runs/viz/NAME/frames --port 8080
+```
+
+The viewer shows one frame at a time. Use the controls to pick the frame, the layer (floor, column_max, cost, elevation) and the feature.
+
+`self_test/soft_feature_check` checks the layer against nvblox's own 128-channel `FeatureLayer` on a synthetic scene (bit-equal first 8 channels), and checks the BEV readout.
 
 ## Not ported yet
 
@@ -54,6 +83,7 @@ Without `HOUND_DORA_ROOT` the dora target is not built.
 ## Run on a rosbag (inside the container)
 
 ```bash
+dora/run_bag_dora.sh NAME SOFT=1 [PROMPTS=ground,dirt,...] [SPEED=0.25] [DELAY_S=40]           # + color -> dora_yoloe -> soft_maps -> feature_map
 dora/compare_ros_dora.sh TAG [RATE=0.25] [DURATION_S=20] [KEEP_MAPS=1] [CLEAR_AT_S=8] [SAVE_AT_S=6,15]   # ROS, dora, ROS; statistics only
 dora/run_bag_dora.sh NAME [SPEED=1.0] [START_S=0] [DURATION_S=0] [SAVE_EVERY_S=1.0]   # bag_source.py -> node -> local_map_sink.py
 dora/run_bag_ros.sh  NAME [...]                                                      # ROS mapping_node on the same bag
