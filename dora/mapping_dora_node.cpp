@@ -11,13 +11,17 @@
 //   lidar             lidar_scan {"stamp_ns", "frame_id", "points": f32[N,3], optional "time": f32[N] seconds}
 //   map_clear         any message: empty the TSDF
 //   save_layer_cake   any message: save the TSDF/color LayerCake to layer_cake_path
-// Output:
+//   soft_maps         YOLOE soft_maps {"channels": [str], "prompt_version", "cameras": [{"name", "stamp" (s),
+//                     "maps": f16[C,H,W] 0..1, "K": f64[3,3] of the H x W grid}]}   (use_soft_maps: true)
+// Outputs:
 //   local_map         {"stamp_ns", "frame_id", "resolution", "width", "height", "origin": f64[3],
 //                      "elevation": f32[H,W], "costmap": f32[H,W]}   + timings in the metadata
+//   feature_map       same grid and stamp as local_map, when soft maps were integrated: {"channels": [str],
+//                      "floor": f16[C,H,W], "column_max": f16[C,H,W], "weight": f16[H,W]} (see SoftFeatureMap::toBev)
 //
 // Config: YAML file from $HOUND_MAPPING_CONFIG (or argv[1]); flat or nested keys, same names as the ROS node's
-// parameters ("ros2 param dump" output works as is). Not ported yet: color and people-mask integration, prior BEV,
-// lethal overlay, debug publishers, map->odom tf save.
+// parameters ("ros2 param dump" output works as is). Not ported yet: color and people-mask integration, debug
+// publishers. The soft-map feature layer is dora-only (the ROS node has no such input).
 #include <fstream>
 #include <iomanip>
 #include <glog/logging.h>
@@ -39,6 +43,7 @@
 #include <unordered_map>
 
 #include <nvblox/nvblox.h>
+#include <nvblox/utils/timing.h>
 #include <opencv2/core.hpp>
 
 #include "dora_msg.hpp"
@@ -47,6 +52,7 @@
 #include "hound_mapping/prior_bev_gpu.hpp"
 #include "hound_mapping/mapper_core.hpp"
 #include "hound_mapping/odom_pose_buffer.hpp"
+#include "hound_mapping/soft_feature_map.hpp"
 
 using namespace hound_mapping;
 namespace dm = hound_mapping::dora_msg;
@@ -247,6 +253,12 @@ class MappingDoraNode {
                              lidar_above_deg_ * kDegToRad);
     }
     lidar_stream_ = std::make_shared<nvblox::CudaStreamOwning>();
+    if (use_soft_maps_) {
+      soft_ = std::make_unique<SoftFeatureMap>(voxel_size_);
+      soft_z_min_rel_ = ec.elev_z_min_rel;
+      soft_z_max_rel_ = ec.elev_z_max_rel;
+      soft_weight_min_ = ec.color_weight_min;
+    }
     odom_.set_horizon_s(P.num("pose_buffer_s", 1.0));
 
     for (const auto& name : camera_names_) {
@@ -320,7 +332,10 @@ class MappingDoraNode {
     LocalMaps maps;
     int64_t stamp_ns{0};
     float clearing_z{0.f};
-    double integrate_ms{0}, bev_ms{0}, loop1_ms{0};
+    double integrate_ms{0}, bev_ms{0}, loop1_ms{0}, soft_bev_ms{0}, soft_integrate_ms{0};
+    // feature_map (soft layer on the BEV grid), empty when no soft maps were integrated
+    std::vector<std::string> soft_channels;
+    std::vector<uint16_t> soft_floor, soft_colmax, soft_weight;
   };
 
   // ---- params
@@ -410,6 +425,11 @@ class MappingDoraNode {
     lethal_map_path_ = P_.s("lethal_map_path", "");
     map_frame_ = P_.s("map_frame", "map");
     save_map_odom_tf_ = P_.b("save_map_odom_tf", true);
+    use_soft_maps_ = P_.b("use_soft_maps", false);
+    soft_frame_template_ = P_.s("soft_frame_template", "{name}_color_optical_frame");
+    // nvblox needs grid rows and cols divisible by this (YOLOE grid 160 x 90). 1 = the color path's ray density
+    // (640 x 360 with factor 4).
+    soft_ray_sub_ = P_.i("soft_sphere_tracing_ray_subsampling_factor", 1);
     if (P_.b("use_color", false) || P_.b("use_people_mask", false))
       std::cerr << "[hound_mapping_dora] WARN color / people-mask integration is not supported yet; depth + lidar only\n";
   }
@@ -441,6 +461,11 @@ class MappingDoraNode {
       if (!use_lidar_) return;
       std::lock_guard<std::mutex> lock(inbox_mu_);
       pending_lidar_ = std::make_shared<dm::Message>(std::move(msg));
+      requestDrain();
+    } else if (id == "soft_maps") {
+      if (!soft_) return;
+      std::lock_guard<std::mutex> lock(inbox_mu_);
+      pending_soft_ = std::make_shared<dm::Message>(std::move(msg));
       requestDrain();
     } else if (id == "map_clear") {
       std::lock_guard<std::mutex> lock(wake_mu_);
@@ -577,17 +602,20 @@ class MappingDoraNode {
     }
     if (do_clear) {
       mapper_->clear();
+      if (soft_) soft_->clear();
       std::lock_guard<std::mutex> lock(pub_mu_);
       pending_job_.reset();
       std::cerr << "[hound_mapping_dora] map_clear: TSDF emptied\n";
     }
 
     const auto t_all = Clock::now();
-    std::shared_ptr<dm::Message> lidar_msg;
+    std::shared_ptr<dm::Message> lidar_msg, soft_msg;
     std::vector<std::pair<std::shared_ptr<CamSlot>, std::shared_ptr<dm::Message>>> depth_msgs;
     {
       std::lock_guard<std::mutex> lock(inbox_mu_);
       lidar_msg = pending_lidar_;
+      soft_msg = std::move(pending_soft_);
+      pending_soft_.reset();
       for (auto& slot : slot_order_) {
         depth_msgs.push_back({slot, slot->pending});
         slot->pending.reset();
@@ -660,6 +688,15 @@ class MappingDoraNode {
       integrate_ms += msSince(t0);
     }
 
+    // soft maps paint the TSDF after the geometry, like the ROS node's color step
+    double soft_integrate_ms = 0.0;
+    if (soft_msg) {
+      const auto t0 = Clock::now();
+      integrateSoftMaps(*soft_msg, &stamp_for_map);
+      soft_integrate_ms = msSince(t0);
+      integrate_ms += soft_integrate_ms;
+    }
+
     int64_t stamp_ns = stamp_for_map;
     if (stamp_ns == 0) {
       // Nothing new integrated: the map still follows the robot. Same as the ROS node's now():
@@ -671,7 +708,10 @@ class MappingDoraNode {
     }
     nvblox::Transform T_L_clear;
     if (!lookupTf(clearing_frame_, stamp_ns, &T_L_clear)) return;
-    if (rateOk(&last_clear_ns_, clear_rate_hz_, stamp_ns)) mapper_->clearOutsideRadius(T_L_clear.translation());
+    if (rateOk(&last_clear_ns_, clear_rate_hz_, stamp_ns)) {
+      mapper_->clearOutsideRadius(T_L_clear.translation());
+      if (soft_) soft_->clearOutsideRadius(T_L_clear.translation(), map_clearing_radius_m_);
+    }
 
     ExtractTiming bev_timing;
     Job job;
@@ -680,13 +720,94 @@ class MappingDoraNode {
     job.stamp_ns = stamp_ns;
     job.clearing_z = T_L_clear.translation().z();
     job.integrate_ms = integrate_ms;
+    job.soft_integrate_ms = soft_integrate_ms;
     job.bev_ms = bev_timing.bev_ms;
+    if (soft_ && !soft_channels_.empty() && job.maps.width > 0) {
+      const auto t_s = Clock::now();
+      SoftBevParams sp;
+      sp.origin_x = job.maps.origin_x;
+      sp.origin_y = job.maps.origin_y;
+      sp.resolution = job.maps.resolution;
+      sp.width = job.maps.width;
+      sp.height = job.maps.height;
+      sp.z_min = job.clearing_z + soft_z_min_rel_;  // same Z window as extractBev
+      sp.z_max = job.clearing_z + soft_z_max_rel_;
+      sp.weight_min = soft_weight_min_;
+      const size_t n = static_cast<size_t>(sp.width) * sp.height;
+      job.soft_floor.resize(n * kSoftChannels);
+      job.soft_colmax.resize(n * kSoftChannels);
+      job.soft_weight.resize(n);
+      soft_->toBev(sp, reinterpret_cast<const float*>(job.maps.elevation.data), job.maps.observed.data,
+                   job.soft_floor.data(), job.soft_colmax.data(), job.soft_weight.data());
+      job.soft_channels = soft_channels_;
+      job.soft_bev_ms = msSince(t_s);
+    }
     job.loop1_ms = msSince(t_all);
     {
       std::lock_guard<std::mutex> lock(pub_mu_);
       pending_job_ = std::move(job);  // latest-only: a stale BEV is dropped if the finish step is behind
     }
     pub_cv_.notify_one();
+  }
+
+  /// One soft_maps message: each camera of camera_names (in that order) paints the soft layer once per stamp.
+  void integrateSoftMaps(const dm::Message& m, int64_t* stamp_for_map) {
+    std::vector<std::string> names;
+    auto chans = m.body["channels"];
+    for (size_t i = 0; i < chans.list_size(); ++i) names.push_back(chans.at(i).str());
+    if (names.size() > static_cast<size_t>(kSoftChannels)) {
+      warnThrottled("soft_maps has " + std::to_string(names.size()) + " channels; using the first " +
+                    std::to_string(kSoftChannels));
+      names.resize(kSoftChannels);
+    }
+    const int64_t version = m.body["prompt_version"].i64();
+    if (version != soft_prompt_version_ || names != soft_channels_) {
+      // Channels mean other prompts now: old features would be read as the new ones.
+      if (!soft_channels_.empty()) std::cerr << "[hound_mapping_dora] soft_maps prompts changed: soft layer cleared\n";
+      soft_->clear();
+      soft_prompt_version_ = version;
+      soft_channels_ = names;
+    }
+    auto cams = m.body["cameras"];
+    for (const auto& slot : slot_order_) {
+      for (size_t i = 0; i < cams.list_size(); ++i) {
+        auto c = cams.at(i);
+        if (c["name"].str() != slot->name) continue;
+        if (!c.has("K")) {
+          warnThrottled("soft_maps camera " + slot->name + " has no K");
+          break;
+        }
+        const int64_t ns = std::llround(c["stamp"].f64() * 1e9);
+        int64_t& last = soft_last_ns_[slot->name];
+        if (ns == last) break;
+        std::string frame = soft_frame_template_;
+        if (const auto at = frame.find("{name}"); at != std::string::npos) frame.replace(at, 6, slot->name);
+        nvblox::Transform T_L_C;
+        if (!lookupTf(frame, ns, &T_L_C)) break;
+        const dm::Nd maps = c["maps"].nd();
+        if (maps.shape.size() != 3 || maps.dtype != "<f2") throw dm::Error("soft_maps maps must be <f2 [C,H,W], got " + maps.dtype);
+        const int C = static_cast<int>(maps.shape[0]), H = static_cast<int>(maps.shape[1]), W = static_cast<int>(maps.shape[2]);
+        const int use_c = std::min({C, kSoftChannels, static_cast<int>(names.size())});
+        const size_t hw = static_cast<size_t>(H) * W;
+        std::vector<uint16_t> hwc(hw * kSoftChannels, 0);  // float16 bits, channels >= use_c stay 0
+        const uint16_t* src = maps.as<uint16_t>();
+        for (int k = 0; k < use_c; ++k)
+          for (size_t px = 0; px < hw; ++px) hwc[px * kSoftChannels + k] = src[k * hw + px];
+        static_assert(sizeof(SoftArray) == kSoftChannels * sizeof(uint16_t), "SoftArray layout");
+        SoftImage img(nvblox::MemoryType::kDevice);
+        img.copyFrom(H, W, reinterpret_cast<const SoftArray*>(hwc.data()));
+        const double* k = c["K"].nd().as<double>();
+        const nvblox::Camera cam(static_cast<float>(k[0]), static_cast<float>(k[4]), static_cast<float>(k[2]),
+                                 static_cast<float>(k[5]), W, H);
+        IntegratorSettings s = slot->integ;  // the camera's color settings, as mapper_->applyColorSettings
+        s.sphere_tracing_ray_subsampling_factor = soft_ray_sub_;
+        soft_->applySettings(s);
+        soft_->integrate(img, T_L_C, cam, mapper_->mapper().tsdf_layer());
+        last = ns;
+        if (*stamp_for_map == 0) *stamp_for_map = ns;
+        break;
+      }
+    }
   }
 
   // ---- publisher: inpaint + slope + send
@@ -924,6 +1045,7 @@ class MappingDoraNode {
 
     auto meta = new_metadata();
     meta->set_float("integrate_ms", job->integrate_ms);
+    if (soft_) meta->set_float("soft_integrate_ms", job->soft_integrate_ms);  // part of integrate_ms
     meta->set_float("bev_ms", job->bev_ms);
     meta->set_float("inpaint_ms", fin.inpaint_ms);
     meta->set_float("slope_ms", fin.slope_ms);
@@ -932,7 +1054,32 @@ class MappingDoraNode {
     meta->set_float("loop2_ms", finish_ms);
     meta->set_float("serialize_ms", serialize_ms);
     node_.send("local_map", msg, std::move(meta));
+    if (!job->soft_channels.empty()) sendFeatureMap(*job, origin);
     if (++n_published_ % 50 == 1) std::cerr << "[hound_mapping_dora] local_map #" << n_published_ << " " << w << "x" << h << "\n";
+  }
+
+  void sendFeatureMap(const Job& job, const double origin[3]) {
+    const int64_t h = job.maps.height, w = job.maps.width, c = static_cast<int64_t>(job.soft_channels.size());
+    const size_t n = static_cast<size_t>(h * w);
+    std::vector<dm::Field> items;
+    for (int64_t i = 0; i < c; ++i) items.push_back({"i" + std::to_string(i), dm::arr_str(job.soft_channels[i])});
+    auto msg = dm::encode(
+        "feature_map",
+        {{"stamp", dm::arr_f64(static_cast<double>(job.stamp_ns) * 1e-9)},
+         {"stamp_ns", dm::arr_i64(job.stamp_ns)},
+         {"frame_id", dm::arr_str(global_frame_)},
+         {"resolution", dm::arr_f64(job.maps.resolution)},
+         {"width", dm::arr_i64(w)},
+         {"height", dm::arr_i64(h)},
+         {"origin", dm::arr_nd(origin, 3 * sizeof(double), {3}, "<f8")},
+         {"channels", dm::arr_struct({{"__list__", dm::arr_bool(true)}, {"items", dm::arr_struct(items)}})},
+         // channel-major buffers: the first c channels are the first c * n values
+         {"floor", dm::arr_nd(job.soft_floor.data(), c * n * sizeof(uint16_t), {c, h, w}, "<f2")},
+         {"column_max", dm::arr_nd(job.soft_colmax.data(), c * n * sizeof(uint16_t), {c, h, w}, "<f2")},
+         {"weight", dm::arr_nd(job.soft_weight.data(), n * sizeof(uint16_t), {h, w}, "<f2")}});
+    auto meta = new_metadata();
+    meta->set_float("soft_bev_ms", job.soft_bev_ms);
+    node_.send("feature_map", msg, std::move(meta));
   }
 
   const Params& P_;
@@ -966,6 +1113,17 @@ class MappingDoraNode {
 
   std::mutex inbox_mu_;
   std::shared_ptr<dm::Message> pending_lidar_;
+  std::shared_ptr<dm::Message> pending_soft_;
+
+  // soft maps (worker thread only)
+  bool use_soft_maps_{false};
+  std::string soft_frame_template_;
+  int soft_ray_sub_{1};
+  float soft_z_min_rel_{-1.f}, soft_z_max_rel_{1.5f}, soft_weight_min_{1e-3f};
+  std::unique_ptr<SoftFeatureMap> soft_;
+  std::vector<std::string> soft_channels_;
+  int64_t soft_prompt_version_{-1};
+  std::map<std::string, int64_t> soft_last_ns_;
 
   std::mutex wake_mu_;
   std::condition_variable wake_cv_;
@@ -996,6 +1154,7 @@ int main(int argc, char** argv) {
     Params params(path);
     MappingDoraNode node(params);
     node.run();
+    std::cerr << "[hound_mapping_dora] nvblox timers (CPU wall time per step):\n" << nvblox::timing::Timing::Print();
   } catch (const std::exception& e) {
     std::cerr << "[hound_mapping_dora] fatal: " << e.what() << "\n";
     return 1;

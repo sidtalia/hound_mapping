@@ -1,0 +1,59 @@
+# Rosbag -> dora -> (color -> dora_yoloe -> soft_maps) + depth/lidar -> hound_mapping_dora -> local_map + feature_map.
+# Placeholders: __SOURCE__ __NODE__ __SINK__ __YOLOE__
+nodes:
+  - id: bag
+    path: __SOURCE__
+    inputs:
+      tick: dora/timer/millis/2
+    outputs: [depth_camera_front, depth_camera_left, depth_camera_right, image_camera_front, image_camera_left, image_camera_right,
+              lidar, odometry, static_tf, clock, map_clear, save_layer_cake]
+  - id: yoloe
+    path: __YOLOE__
+    inputs:
+      image_camera_front: bag/image_camera_front
+      image_camera_left: bag/image_camera_left
+      image_camera_right: bag/image_camera_right
+    outputs: [masks, soft_maps]
+  - id: mapping
+    path: __NODE__
+    inputs:
+      static_tf:
+        source: bag/static_tf
+        queue_size: 100
+      odometry:
+        source: bag/odometry
+        queue_size: 10
+      clock:
+        source: bag/clock
+        queue_size: 1
+      map_clear:
+        source: bag/map_clear
+        queue_size: 4
+      save_layer_cake:
+        source: bag/save_layer_cake
+        queue_size: 4
+      lidar:
+        source: bag/lidar
+        queue_size: 4
+      depth_camera_front:
+        source: bag/depth_camera_front
+        queue_size: 4
+      depth_camera_left:
+        source: bag/depth_camera_left
+        queue_size: 4
+      depth_camera_right:
+        source: bag/depth_camera_right
+        queue_size: 4
+      soft_maps:
+        source: yoloe/soft_maps
+        queue_size: 2
+    outputs: [local_map, feature_map]
+  - id: sink
+    path: __SINK__
+    inputs:
+      local_map:
+        source: mapping/local_map
+        queue_size: 16
+      feature_map:
+        source: mapping/feature_map
+        queue_size: 4

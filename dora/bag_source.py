@@ -2,6 +2,7 @@
 """Rosbag -> dora: publishes the inputs hound_mapping needs, as the self-describing messages mapping_dora_node.cpp reads.
 
   depth_<camera>   camera_frame  depth float32 [H,W] metres (16UC1 mm -> m, like the ROS node), intrinsics f64 [3,3] from the latest camera_info
+  image_<camera>   camera_frame  rgb uint8 [H,W,3], intrinsics of the color camera_info (only with "color": true; input of dora_yoloe)
   lidar            lidar_scan    points f32 [N,3], time f32 [N] (PointCloud2 fields x, y, z and time, t or timestamp, as the ROS node)
   odometry         odometry      pose f64 [7] = x y z qw qx qy qz
   static_tf        static_tf     all transforms seen so far, re-sent when one changes
@@ -11,7 +12,7 @@
 Stamps are the message header stamps (stamp_ns, exact). Messages leave in bag-time order at `speed` x real time
 (drive it with a dora timer tick). Config: JSON file named by $HOUND_BAG_SOURCE_CONFIG:
   {"bag": dir, "cameras": ["camera_front", ...], "lidar_topic": "/livox/cloud", "odom_topic": "/ekf/odometry",
-   "speed": 1.0, "start_s": 0, "duration_s": 0}
+   "speed": 1.0, "start_s": 0, "duration_s": 0, "color": false}
 """
 import json
 import os
@@ -45,6 +46,15 @@ def depth_m(m):
     raise ValueError(f"depth encoding {m.encoding}")
 
 
+def rgb(m):
+    img = np.frombuffer(m.data, dtype=np.uint8).reshape(m.height, m.step)[:, : m.width * 3].reshape(m.height, m.width, 3)
+    if m.encoding == "rgb8":
+        return np.ascontiguousarray(img)
+    if m.encoding == "bgr8":
+        return np.ascontiguousarray(img[:, :, ::-1])
+    raise ValueError(f"color encoding {m.encoding}")
+
+
 def cloud(m):
     f = {x.name: x.offset for x in m.fields}
     n = m.width * m.height
@@ -60,6 +70,9 @@ def build_stream():
     for c in CAMS:
         topics[f"/{c}/depth/image_rect_raw"] = ("depth", c)
         topics[f"/{c}/depth/camera_info"] = ("info", c)
+        if cfg.get("color"):
+            topics[f"/{c}/color/image_raw"] = ("color", c)
+            topics[f"/{c}/color/camera_info"] = ("cinfo", c)
     global BAG_START
     r = AnyReader([Path(cfg["bag"])])
     r.open()
@@ -77,7 +90,7 @@ def build_stream():
 
 node = Node()
 stream, nxt = build_stream(), None
-infos, tfs = {}, {}
+infos, cinfos, tfs = {}, {}, {}
 t_bag0, t_wall0, sent, done = None, None, {}, False
 last_clock = 0.0
 triggers = None  # [(bag time ns, output id)], built once the bag is open
@@ -111,6 +124,14 @@ def emit(kind, m):
             send("static_tf", "static_tf", {"transforms": [{"parent": p, "child": c, "pose": np.array(pose, np.float64)} for c, (p, pose) in tfs.items()]})
     elif kind[0] == "info":
         infos[kind[1]] = np.array(m.k, np.float64).reshape(3, 3)
+    elif kind[0] == "cinfo":
+        cinfos[kind[1]] = np.array(m.k, np.float64).reshape(3, 3)
+    elif kind[0] == "color":
+        cam = kind[1]
+        if cam not in cinfos:
+            return
+        send(f"image_{cam}", "camera_frame", {"name": cam, "stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header),
+                                              "frame_id": m.header.frame_id, "rgb": rgb(m), "intrinsics": cinfos[cam]})
     elif kind[0] == "depth":
         cam = kind[1]
         if cam not in infos:
