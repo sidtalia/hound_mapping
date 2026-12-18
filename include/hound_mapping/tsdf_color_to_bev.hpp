@@ -52,7 +52,6 @@ class TsdfColorToBevWorkspace {
   ~TsdfColorToBevWorkspace();
 
   void ensureCells(int cells, int nz);
-  void ensureBlocks(int n_blocks);
 
   float* elev_d = nullptr;
   float* lum_d = nullptr;
@@ -66,12 +65,10 @@ class TsdfColorToBevWorkspace {
   /// Per-cell, per-Z-bin min luminance (0–255). 0xFFFFFFFF = no color in bin.
   /// Indexed [cell * nz + iz]. Used when that iz is chosen as the floor.
   uint32_t* lum_iz_u_d = nullptr;
-  nvblox::Index3D* block_indices_d = nullptr;
 
   int cell_capacity = 0;
   int bit_words = 0;
   int nz_capacity = 0;
-  int block_capacity = 0;
 };
 
 /// Block-scatter TSDF → BEV: free/occ Z-bits → overhang floor → semantic cost.

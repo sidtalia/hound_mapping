@@ -141,24 +141,28 @@ __device__ inline bool closestColorLuminance(
 __global__ void scatter_block_voxels_kernel(
     nvblox::Index3DDeviceHashMapType<nvblox::TsdfBlock> tsdf_hash,
     nvblox::Index3DDeviceHashMapType<nvblox::ColorBlock> color_hash,
-    const nvblox::Index3D* blocks, int n_blocks, float block_size,
+    nvblox::Index3D box_min, nvblox::Index3D box_dim, float block_size,
     float origin_x, float origin_y, float resolution, int width, int height,
     float z_min, float z_max, float step, int nz, float tsdf_weight_min,
     float bev_occ_tsdf_max_m, float color_weight_min, float color_band_m,
     float voxel_size, int n_words, uint32_t* occ_bits, uint32_t* free_bits,
     uint32_t* lum_iz_u) {
+  // One thread block per block index in the window's box (a superset of the blocks that overlap it);
+  // absent blocks exit, and the per-voxel checks below drop voxels outside the window.
   const int b = static_cast<int>(blockIdx.x);
-  if (b >= n_blocks) {
+  const nvblox::Index3D bi(
+      box_min.x() + b % box_dim.x(), box_min.y() + (b / box_dim.x()) % box_dim.y(),
+      box_min.z() + b / (box_dim.x() * box_dim.y()));
+  __shared__ nvblox::TsdfBlock* block;
+  if (threadIdx.x == 0) {
+    block = nvblox::getBlockPtr(tsdf_hash, bi);
+  }
+  __syncthreads();
+  if (block == nullptr) {
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
   if (tid >= kVoxelsPerBlock) {
-    return;
-  }
-
-  const nvblox::Index3D bi = blocks[b];
-  nvblox::TsdfBlock* block = nvblox::getBlockPtr(tsdf_hash, bi);
-  if (block == nullptr) {
     return;
   }
 
@@ -435,29 +439,6 @@ void checkCuda(cudaError_t err, const char* what) {
   }
 }
 
-bool blockOverlapsWindow(
-    const nvblox::Index3D& bi, float block_size, float origin_x, float origin_y,
-    float res, int width, int height, float z_min, float z_max) {
-  const nvblox::Vector3f o =
-      nvblox::getPositionFromBlockIndex(block_size, bi);
-  const float x0 = o.x();
-  const float y0 = o.y();
-  const float z0 = o.z();
-  const float x1 = x0 + block_size;
-  const float y1 = y0 + block_size;
-  const float z1 = z0 + block_size;
-  const float wx0 = origin_x;
-  const float wy0 = origin_y;
-  const float wx1 = origin_x + width * res;
-  const float wy1 = origin_y + height * res;
-  if (x1 < wx0 || x0 > wx1 || y1 < wy0 || y0 > wy1) {
-    return false;
-  }
-  if (z1 < z_min || z0 > z_max) {
-    return false;
-  }
-  return true;
-}
 
 }  // namespace
 
@@ -485,9 +466,6 @@ TsdfColorToBevWorkspace::~TsdfColorToBevWorkspace() {
   }
   if (free_bits_d) {
     cudaFree(free_bits_d);
-  }
-  if (block_indices_d) {
-    cudaFree(block_indices_d);
   }
 }
 
@@ -563,21 +541,6 @@ void TsdfColorToBevWorkspace::ensureCells(int cells, int nz) {
   bit_words = words;
 }
 
-void TsdfColorToBevWorkspace::ensureBlocks(int n_blocks) {
-  if (n_blocks <= block_capacity) {
-    return;
-  }
-  if (block_indices_d) {
-    cudaFree(block_indices_d);
-    block_indices_d = nullptr;
-  }
-  checkCuda(
-      cudaMalloc(
-          &block_indices_d, static_cast<size_t>(n_blocks) * sizeof(nvblox::Index3D)),
-      "cudaMalloc block_indices");
-  block_capacity = n_blocks;
-}
-
 void tsdf_color_to_bev(
     const nvblox::TsdfLayer& tsdf, const nvblox::ColorLayer& color,
     const TsdfColorToBevParams& params, TsdfColorToBevWorkspace* workspace,
@@ -607,7 +570,10 @@ void tsdf_color_to_bev(
   checkCuda(
       cudaMemsetAsync(workspace->free_bits_d, 0, nbytes_bits, cuda_stream),
       "memset free_bits");
-  checkCuda(
+  // An empty color layer can never give luminance: skip the per-voxel color search and its buffer.
+  const bool use_color = color.numBlocks() > 0;
+  uint32_t* lum_iz_u = use_color ? workspace->lum_iz_u_d : nullptr;
+  if (use_color) checkCuda(
       cudaMemsetAsync(
           workspace->lum_iz_u_d, 0xFF,
           static_cast<size_t>(n) * static_cast<size_t>(nz) * sizeof(uint32_t),
@@ -624,40 +590,32 @@ void tsdf_color_to_bev(
         "H2D cost init unobserved");
   }
 
-  std::vector<nvblox::Index3D> blocks;
-  blocks.reserve(static_cast<size_t>(tsdf.numBlocks()));
-  for (const nvblox::Index3D& bi : tsdf.getAllBlockIndices()) {
-    if (blockOverlapsWindow(
-            bi, block_size, params.origin_x, params.origin_y, params.resolution,
-            params.width, params.height, params.z_min, params.z_max)) {
-      blocks.push_back(bi);
-    }
-  }
+  // Block index box around the window, padded by one block on each side (float edges).
+  const nvblox::Index3D box_min(
+      static_cast<int>(std::floor(params.origin_x / block_size)) - 1,
+      static_cast<int>(std::floor(params.origin_y / block_size)) - 1,
+      static_cast<int>(std::floor(params.z_min / block_size)) - 1);
+  const nvblox::Index3D box_max(
+      static_cast<int>(std::floor((params.origin_x + params.width * params.resolution) / block_size)) + 1,
+      static_cast<int>(std::floor((params.origin_y + params.height * params.resolution) / block_size)) + 1,
+      static_cast<int>(std::floor(params.z_max / block_size)) + 1);
+  const nvblox::Index3D box_dim = box_max - box_min + nvblox::Index3D(1, 1, 1);
+  const int n_box = box_dim.x() * box_dim.y() * box_dim.z();
 
   auto& tsdf_view = tsdf.getGpuLayerView(cuda_stream);
-  auto& color_view = color.getGpuLayerView(cuda_stream);
   const auto tsdf_hash = tsdf_view.getHash().impl_;
-  const auto color_hash = color_view.getHash().impl_;
+  const auto color_hash = use_color ? color.getGpuLayerView(cuda_stream).getHash().impl_
+                                    : decltype(color.getGpuLayerView(cuda_stream).getHash().impl_){};
 
-  if (!blocks.empty()) {
-    workspace->ensureBlocks(static_cast<int>(blocks.size()));
-    checkCuda(
-        cudaMemcpyAsync(
-            workspace->block_indices_d, blocks.data(),
-            blocks.size() * sizeof(nvblox::Index3D), cudaMemcpyHostToDevice,
-            cuda_stream),
-        "H2D block_indices");
-
+  if (tsdf.numBlocks() > 0) {
     const float color_band = fmaxf(4.f * voxel_size, params.color_z_search_half_band_m);
-    scatter_block_voxels_kernel<<<static_cast<int>(blocks.size()),
-                                  kVoxelsPerBlock, 0, cuda_stream>>>(
-        tsdf_hash, color_hash, workspace->block_indices_d,
-        static_cast<int>(blocks.size()), block_size, params.origin_x,
+    scatter_block_voxels_kernel<<<n_box, kVoxelsPerBlock, 0, cuda_stream>>>(
+        tsdf_hash, color_hash, box_min, box_dim, block_size, params.origin_x,
         params.origin_y, params.resolution, params.width, params.height,
         params.z_min, params.z_max, step, nz, params.tsdf_weight_min,
         params.bev_occ_tsdf_max_m, params.color_weight_min, color_band,
         voxel_size, n_words, workspace->occ_bits_d, workspace->free_bits_d,
-        workspace->lum_iz_u_d);
+        lum_iz_u);
     checkCuda(cudaGetLastError(), "scatter_block_voxels_kernel");
   }
 
@@ -672,7 +630,7 @@ void tsdf_color_to_bev(
       params.resolution, params.width, params.height, params.z_max, step, nz,
       params.unknown_elev_z, params.robot_height_m, params.tsdf_weight_min,
       params.bev_occ_tsdf_max_m, params.unobserved_luminance, n_words,
-      workspace->occ_bits_d, workspace->free_bits_d, workspace->lum_iz_u_d,
+      workspace->occ_bits_d, workspace->free_bits_d, lum_iz_u,
       workspace->elev_d, workspace->lum_d, workspace->cost_d, workspace->obs_d,
       prior_ok ? prior->elev_d : nullptr,
       prior_ok ? prior->cost_d : nullptr,
