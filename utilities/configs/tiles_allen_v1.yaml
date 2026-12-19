@@ -1,0 +1,32 @@
+# Tile set for the Allen backside area from the 2026-08-30 bag (prior_tiles). Paths are relative to the data workspace (now ~/catkin_ws/src/hound_mujoco); run from there:
+#   .venv/bin/python ../hound_mapping/utilities/tools/prior_tiles.py build ../hound_mapping/utilities/configs/tiles_allen_v1.yaml
+grid: {epsg: 32610, tile_m: 32.0, res: 0.05}        # UTM 10N, Sid: 32 m tiles
+root: data/prior_tiles/allen_v1
+classes: default                                     # hound_prior/prior_classes.yaml
+slice:                                              # same parameters as the mapper run soft_full_x1_2hz
+  mapper_params: data/jetson_dora/soft_full_x1_2hz_obs/params.yaml
+  rule: mapper                                      # or clearance (see prior_tiles/slicer.py)
+priority:                                           # per pixel, first valid source wins
+  geometry: [bag, dep3]
+  semantics: [bag]
+  material: [bag]
+semantic_z_tol: 0.3
+loader: {hysteresis: 0.25}
+sources:
+  - name: bag                                       # bag-informed GP + structures + materials
+    type: bag
+    gp: data/terrain/gp_both_struct_a3d.npz
+    struct: data/terrain/struct_class_a3d.npz
+    struct_feat: data/struct_feat_a3d.npz
+    material: data/terrain/material_a3d.npz
+    align: data/bag_0830_alignment_manual3d.json
+    sigma_h: 0.5
+    material_logodds: {lidar: 2.3, osm: 2.3, nearest: 0.0}
+    structure_conf: 2.3
+    building_h: 10.0
+    footprint_h: 0.8
+  - name: dep3                                      # 3DEP-only GP (independent of the bag)
+    type: heightfield
+    gp: data/terrain/gp_dep_a3d.npz
+    align: data/bag_0830_alignment_manual3d.json
+    sigma_h: 0.5
