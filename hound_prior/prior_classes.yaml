@@ -1,0 +1,21 @@
+# Prior classes for the tile system (prior_tiles/). ids 0-5 are the structure classes of structure_class.py and the
+# traction side-car; 6+ come from CAD / meshes. lethal: the prior lethal mask (1 free / 0 lethal). channel: the
+# feature channel the label votes for (+conf on it, -conf on the others). "stairs" is not a mapper channel yet.
+# rank: which label a merged interval keeps when two tops tie (door / elevator marks sit on the slab top).
+# material: traction material id of the side-car (0 paved, 1 grass, 2 structure); -1 = take it from the source.
+channels: [ground, dirt, grass, pavement, asphalt, tree, wall, person, stairs]
+classes:
+  - {id: 0,  name: ground,     lethal: false, channel: null,  rank: 0, material: -1}
+  - {id: 1,  name: building,   lethal: true,  channel: wall,  rank: 1, material: 2}
+  - {id: 2,  name: rigid,      lethal: true,  channel: wall,  rank: 1, material: 2}
+  - {id: 3,  name: vegetation, lethal: true,  channel: tree,  rank: 1, material: 2}
+  - {id: 4,  name: overhead,   lethal: false, channel: null,  rank: 0, material: -1}
+  - {id: 5,  name: transient,  lethal: false, channel: person, rank: 0, material: -1, in_prior: false}
+  - {id: 6,  name: floor,      lethal: false, channel: ground, rank: 0, material: 0}
+  - {id: 7,  name: stairs,     lethal: false, channel: stairs, rank: 3, material: 2}
+  - {id: 8,  name: elevator,   lethal: false, channel: ground, rank: 4, material: 0}
+  - {id: 9,  name: door,       lethal: false, channel: ground, rank: 4, material: 0}
+  - {id: 10, name: ramp,       lethal: false, channel: ground, rank: 2, material: 0}
+  - {id: 11, name: wall,       lethal: true,  channel: wall,  rank: 1, material: 2}
+  - {id: 12, name: furniture,  lethal: true,  channel: null,  rank: 1, material: 2}
+  - {id: 13, name: ceiling,    lethal: false, channel: null,  rank: 0, material: 2}
