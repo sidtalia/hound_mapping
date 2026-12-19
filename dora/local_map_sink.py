@@ -2,7 +2,8 @@
 """Consumer for local_map (+ feature_map): logs timings of every map, saves the first map of every `save_every_s` bag
 seconds as npz. For feature_map: one stats row per map in features.jsonl, and the last one as last_feature_map.npz.
 With feature_save_every_s > 0, the first feature_map of every feature_save_every_s bag seconds is also saved with its
-local_map as frames/<stamp_ns>.npz (elevation f16, costmap u8, floor/column_max/weight f16, channels) for view_feature_maps.py.
+local_map as frames/<stamp_ns>.npz (elevation f16, costmap u8, observed u8 when the node sends it, floor/column_max/weight
+f16, channels) for view_feature_maps.py.
 Config: JSON named by $HOUND_SINK_CONFIG: {"out_dir": ..., "save_every_s": 1.0, "feature_save_every_s": 0}"""
 import json
 import os
@@ -51,6 +52,7 @@ for ev in Node():
             np.savez_compressed(out / "frames" / f"{ns}.npz", stamp_ns=ns, origin=b["origin"], resolution=b["resolution"],
                                 elevation=lm["elevation"].astype(np.float16),
                                 costmap=np.clip(np.rint(lm["costmap"]), 0, 255).astype(np.uint8),
+                                **({"observed": lm["observed"].astype(np.uint8)} if "observed" in lm else {}),
                                 floor=b["floor"], column_max=b["column_max"], weight=b["weight"], channels=np.array(b["channels"]))
             nsaved += 1
         continue

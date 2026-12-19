@@ -15,7 +15,9 @@
 //                     "maps": f16[C,H,W] 0..1, "K": f64[3,3] of the H x W grid}]}   (use_soft_maps: true)
 // Outputs:
 //   local_map         {"stamp_ns", "frame_id", "resolution", "width", "height", "origin": f64[3],
-//                      "elevation": f32[H,W], "costmap": f32[H,W]}   + timings in the metadata
+//                      "elevation": f32[H,W], "costmap": f32[H,W], "observed": u1[H,W]}   + timings in the metadata
+//                     observed: 255 where the floor came from the TSDF (or from the prior with prior_fill_enabled),
+//                     before inpaint; 0 = filled by inpaint
 //   feature_map       same grid and stamp as local_map, when soft maps were integrated: {"channels": [str],
 //                      "floor": f16[C,H,W], "column_max": f16[C,H,W], "weight": f16[H,W]} (see SoftFeatureMap::toBev)
 //
@@ -1028,6 +1030,7 @@ class MappingDoraNode {
     const auto t_ser = Clock::now();
     const cv::Mat elev = job->maps.elevation.isContinuous() ? job->maps.elevation : job->maps.elevation.clone();
     const cv::Mat cost = job->maps.cost.isContinuous() ? job->maps.cost : job->maps.cost.clone();
+    const cv::Mat obs = job->maps.observed.isContinuous() ? job->maps.observed : job->maps.observed.clone();
     const int64_t h = job->maps.height, w = job->maps.width;
     const double origin[3] = {job->maps.origin_x, job->maps.origin_y, job->clearing_z};
     auto msg = dm::encode(
@@ -1040,7 +1043,8 @@ class MappingDoraNode {
          {"height", dm::arr_i64(h)},
          {"origin", dm::arr_nd(origin, sizeof(origin), {3}, "<f8")},
          {"elevation", dm::arr_nd(elev.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")},
-         {"costmap", dm::arr_nd(cost.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")}});
+         {"costmap", dm::arr_nd(cost.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")},
+         {"observed", dm::arr_nd(obs.data, static_cast<size_t>(h * w), {h, w}, "|u1")}});
     const double serialize_ms = msSince(t_ser);
 
     auto meta = new_metadata();
