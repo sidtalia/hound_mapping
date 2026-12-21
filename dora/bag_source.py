@@ -22,7 +22,10 @@ vslam_twist_frame: the frame the bag's cuVSLAM twist is in, "body" (default) or 
 Stamps are the message header stamps (stamp_ns, exact). Messages leave in bag-time order at `speed` x real time
 (drive it with a dora timer tick). Config: JSON file named by $HOUND_BAG_SOURCE_CONFIG:
   {"bag": dir, "cameras": ["camera_front", ...], "lidar_topic": "/livox/cloud", "odom_topic": "/ekf/odometry",
-   "speed": 1.0, "start_s": 0, "duration_s": 0, "color": false}
+   "speed": 1.0, "start_s": 0, "duration_s": 0, "color": false, "loop": false}
+loop: at the end, start the same span again. Every stamp of lap k is shifted by the length of the laps before it (+1 s), so
+time never goes back for the mapper, and a map_clear is sent at each restart.
+Optional input "control": an Arrow string "pause" or "play" (from mask_viewer.py). While paused nothing is sent, the clock included.
 Optional "lidar_delta": npz from hound_mujoco tools/dyn_inject.py (injected dynamic agents): for each lidar scan with a
 matching header stamp, points rep_idx are replaced by rep_xyz and add_xyz / add_time are appended (livox_frame).
 """
@@ -45,11 +48,13 @@ VSLAM, GPS, IMUS = cfg.get("vslam_topic"), cfg.get("gps_topic"), cfg.get("imu_to
 TWIST_FRAME = cfg.get("vslam_twist_frame", "body")
 SPEED = float(cfg.get("speed", 1.0))
 CLOCK_HZ = float(cfg.get("clock_hz", 40.0))
+LOOP = bool(cfg.get("loop", False))
 BAG_START = None  # bag start time (ns), set when the reader opens
+OFFSET = 0  # ns added to every stamp sent: lap k of a looped bag continues the timeline
 
 
 def stamp_ns(h):
-    return int(h.stamp.sec) * 1_000_000_000 + int(h.stamp.nanosec)
+    return int(h.stamp.sec) * 1_000_000_000 + int(h.stamp.nanosec) + OFFSET
 
 
 def depth_m(m):
@@ -152,6 +157,7 @@ infos, cinfos, tfs = {}, {}, {}
 t_bag0, t_wall0, sent, done = None, None, {}, False
 last_clock = 0.0
 triggers = None  # [(bag time ns, output id)], built once the bag is open
+paused, t_pause, t_lap_last, lap = False, 0.0, None, 0
 
 
 def send(out_id, type_name, body):
@@ -228,9 +234,28 @@ for ev in node:
         break
     if ev["type"] != "INPUT":
         continue
+    if ev["id"] == "control":
+        cmd = str(ev["value"].to_pylist()[0])
+        if cmd == "pause" and not paused:
+            paused, t_pause = True, time.perf_counter()
+        elif cmd == "play" and paused:
+            paused = False
+            if t_wall0 is not None:
+                t_wall0 += time.perf_counter() - t_pause  # bag time stands still while paused
+        print("CONTROL", cmd, flush=True)
+        continue
+    if paused:
+        continue
     while True:
         if nxt is None:
             nxt = next(stream, None)
+            if nxt is None and LOOP and t_bag0 is not None:
+                send("map_clear", "trigger", {"bag_ns": t_lap_last + OFFSET})  # stamp of the lap's last message
+                OFFSET += t_lap_last - t_bag0 + 1_000_000_000
+                lap += 1
+                print("LAP", lap, "offset_s", OFFSET * 1e-9, sent, flush=True)
+                stream, t_bag0, triggers = build_stream(), None, None
+                nxt = next(stream, None)
             if nxt is None:
                 done = True
                 print("BAG_SOURCE_DONE", sent, "lidar_delta_applied", delta_applied, flush=True)
@@ -241,16 +266,17 @@ for ev in node:
         if (t - t_bag0) * 1e-9 / SPEED > time.perf_counter() - t_wall0:
             break
         emit(kind, m)
+        t_lap_last = t
         nxt = None
     if t_bag0 is not None and not done and time.perf_counter() - last_clock >= 1.0 / CLOCK_HZ:
         last_clock = time.perf_counter()
-        send("clock", "clock", {"stamp_ns": t_bag0 + int((last_clock - t_wall0) * 1e9 * SPEED)})
+        send("clock", "clock", {"stamp_ns": t_bag0 + OFFSET + int((last_clock - t_wall0) * 1e9 * SPEED)})
     if t_bag0 is not None and not done:
         if triggers is None:
-            base = BAG_START + int(float(cfg.get("start_s", 0)) * 1e9)
+            base = BAG_START + OFFSET + int(float(cfg.get("start_s", 0)) * 1e9)
             triggers = sorted([(base + int(float(s) * 1e9), "map_clear") for s in cfg.get("clear_at_s", [])] +
                               [(base + int(float(s) * 1e9), "save_layer_cake") for s in cfg.get("save_at_s", [])])
-        now_bag = t_bag0 + int((time.perf_counter() - t_wall0) * 1e9 * SPEED)
+        now_bag = t_bag0 + OFFSET + int((time.perf_counter() - t_wall0) * 1e9 * SPEED)
         while triggers and triggers[0][0] <= now_bag:
             _, out_id = triggers.pop(0)
             send(out_id, "trigger", {"bag_ns": now_bag})
