@@ -6,6 +6,7 @@
 #         injected agents in the lidar)
 #         MASK=1 (color -> dora_yoloe -> mask_bits -> mask layer -> mask_map; PROMPTS comma list or PROMPTS_FILE one per line (<= 64), MASK_CONF (instance score, 0.1), MASK_CONF_BY (TSV prompt<TAB>score: per-prompt instance score, others MASK_CONF), INST_PROMPTS (comma list: instance word for the dyn tracker, e.g. person,bicycle,car,truck), YOLOE_K (64), MASK_LOGODDS=1 also sends floor_logodds, FEATURE_SAVE_EVERY_S: frames/<ns>_mask.npz)
 #         VIEW=1 (with MASK=1: live viser view, mask_viewer.py instead of the sink, nothing saved; the bag loops; VIEW_PORT (8080) VIEW_STRIDE (2) VIEW_HZ (2))
+#         VIEW=1 PARAMS_B=<params> (no MASK: two mappers, PARAMS and PARAMS_B, on the same looping bag; compare_viewer.py shows both maps side by side; LABEL_A LABEL_B)
 #         SOFT=1 (color -> dora_yoloe -> soft_maps -> feature_map; PROMPTS comma list, YOLOE_STEM, YOLOE_K, FEATURE_SAVE_EVERY_S: frames for view_feature_maps.py; SOFT_MAPPER=0 runs YOLOE but leaves use_soft_maps off in the mapper) LAYER_CAKE_PATH (save target; empty = saving off) CLEAR_AT_S SAVE_AT_S (comma lists, bag s after START_S) DELAY_S (wait before the first message: node start-up, prior BEV load ~40 s) BAG PARAMS SPEED (1.0) START_S (0) DURATION_S (0 = whole bag) SAVE_EVERY_S (1.0) OUT_ROOT NODE PYTHONPATH_DORA_IO  DRY_RUN=1
 set -euo pipefail
 NAME=${1:?usage: run_bag_dora.sh NAME [KEY=VALUE ...]}; shift
@@ -45,8 +46,15 @@ elif [ "${MASK:-0}" = 1 ]; then
     echo "{\"port\": ${VIEW_PORT:-8080}, \"stride\": ${VIEW_STRIDE:-2}, \"max_hz\": ${VIEW_HZ:-2}}" > "$OUT/viewer.json"
   fi
 fi
-[ "${VIEW:-0}" = 1 ] && [ "${MASK:-0}" != 1 ] && { echo "VIEW=1 needs MASK=1"; exit 1; }
-sed -e "s#__SOURCE__#$HM/dora/bag_source.py#" -e "s#__NODE__#$NODE#" -e "s#__SINK__#$HM/dora/local_map_sink.py#" -e "s#__VIEWER__#$HM/dora/mask_viewer.py#" -e "s#__PLAYER__#$HM/dora/mask_bits_player.py#" -e "s#__YOLOE__#$PYTHONPATH_DORA_IO/scripts/dora_yoloe#" "$FLOW" > "$OUT/dataflow.yml"
+VIEWER=$HM/dora/mask_viewer.py
+if [ "${VIEW:-0}" = 1 ] && [ "${MASK:-0}" != 1 ]; then
+  [ -n "${PARAMS_B:-}" ] || { echo "VIEW=1 needs MASK=1 or PARAMS_B"; exit 1; }
+  FLOW=$HM/dora/mapping_compare_view_dataflow.yml VIEWER=$HM/dora/compare_viewer.py
+  python3 -c "import json,sys; print(json.dumps({'port': int(sys.argv[1]), 'stride': int(sys.argv[2]), 'max_hz': float(sys.argv[3]), 'label_a': sys.argv[4], 'label_b': sys.argv[5]}))" \
+    "${VIEW_PORT:-8080}" "${VIEW_STRIDE:-1}" "${VIEW_HZ:-2}" "${LABEL_A:-$(basename "$PARAMS")}" "${LABEL_B:-$(basename "$PARAMS_B")}" > "$OUT/viewer.json"
+  sed -E -e "s#^( *layer_cake_path:).*#\\1 ''#" "$PARAMS_B" > "$OUT/params_b.yaml"   # never save over the real map
+fi
+sed -e "s#__SOURCE__#$HM/dora/bag_source.py#" -e "s#__NODE__#$NODE#" -e "s#__SINK__#$HM/dora/local_map_sink.py#" -e "s#__VIEWER__#$VIEWER#" -e "s#__PARAMS_A__#$OUT/params.yaml#" -e "s#__PARAMS_B__#$OUT/params_b.yaml#" -e "s#__PLAYER__#$HM/dora/mask_bits_player.py#" -e "s#__YOLOE__#$PYTHONPATH_DORA_IO/scripts/dora_yoloe#" "$FLOW" > "$OUT/dataflow.yml"
 # Never save over the real map: layer_cake_path is LAYER_CAKE_PATH (empty by default = saving off), as in run_bag_ros.sh.
 sed -E -e "s#^( *layer_cake_path:).*#\\1 '${LAYER_CAKE_PATH:-}'#" "$PARAMS" > "$OUT/params.yaml"
 [ "${SOFT:-0}" = 1 ] && [ "${SOFT_MAPPER:-1}" = 1 ] && sed -i -E "s#^( *)ros__parameters:#&\\n\\1  use_soft_maps: true#" "$OUT/params.yaml"
