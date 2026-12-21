@@ -518,7 +518,19 @@ class MappingDoraNode {
     lidar_vfov_rad_ = P_.f("lidar.lidar.vertical_fov_rad", P_.f("lidar_vertical_fov_rad", 2.094395f));
     lidar_min_range_ = P_.f("lidar.lidar.min_valid_range_m", P_.f("lidar_min_valid_range_m", 0.3f));
     lidar_mc_ = P_.b("lidar.lidar.use_lidar_motion_compensation", P_.b("use_lidar_motion_compensation", false));
-    lidar_footprint_ = P_.b("lidar_footprint_fill", false);
+    // Lidar image size from the range at which 1 px must cover at most 1 voxel (user: 12 m, 2026-12-21). > 0 overrides
+    // width / height. nvblox needs an even width, and its row step is fov / (height - 1).
+    lidar_image_range_m_ = P_.f("lidar_image_range_m", 12.f);
+    if (lidar_image_range_m_ > 0.f) {
+      const float fov = lidar_below_deg_ > 0.f && lidar_above_deg_ > 0.f
+                            ? (lidar_below_deg_ + lidar_above_deg_) * static_cast<float>(M_PI / 180.0)
+                            : lidar_vfov_rad_;
+      lidar_w_ = 2 * static_cast<int>(std::ceil(M_PI * lidar_image_range_m_ / voxel_size_));
+      lidar_h_ = static_cast<int>(std::ceil(fov * lidar_image_range_m_ / voxel_size_)) + 1;
+      std::cerr << "[hound_mapping_dora] lidar image " << lidar_w_ << "x" << lidar_h_ << " (1 px <= " << voxel_size_
+                << " m at " << lidar_image_range_m_ << " m)\n";
+    }
+    lidar_footprint_ = P_.b("lidar_footprint_fill", true);
     lidar_holdout_every_ = P_.i("lidar_holdout_every", 0);
     if (lidar_footprint_ && lidar_mc_)
       throw std::runtime_error("lidar_footprint_fill does not do motion compensation: set use_lidar_motion_compensation false");
@@ -1736,7 +1748,8 @@ class MappingDoraNode {
   double depth_ignore_bottom_fraction_{0.0}, mapper_rate_hz_{20.0}, clear_rate_hz_{20.0};
   bool tf_fallback_to_latest_{true}, use_lidar_{true}, lidar_mc_{false};
   int lidar_w_{360}, lidar_h_{90};
-  bool lidar_footprint_{false};
+  bool lidar_footprint_{true};
+  float lidar_image_range_m_{12.f};
   int lidar_holdout_every_{0};
   nvblox::DepthImage lidar_fp_image_{nvblox::MemoryType::kDevice};
   nvblox::device_vector<unsigned long long> lidar_fp_keys_;
