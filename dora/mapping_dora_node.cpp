@@ -71,6 +71,7 @@
 #include "hound_mapping/dyn_tracker.hpp"
 #include "hound_mapping/elevation_cost.hpp"
 #include "hound_mapping/lethal_overlay_gpu.hpp"
+#include "hound_mapping/lidar_footprint_image.hpp"
 #include "hound_mapping/prior_bev_gpu.hpp"
 #include "hound_mapping/mapper_core.hpp"
 #include "hound_mapping/odom_pose_buffer.hpp"
@@ -201,7 +202,8 @@ void applyDepthRoi(nvblox::DepthImage* depth, const ImageRoiFrac& roi) {
 
 /// Points [N,3] (+ optional per-point time [N] seconds, or ns when |t| > 10) -> device pointcloud. Same rules as the ROS node.
 bool cloudToNvblox(const dm::Nd& pts_nd, const dm::Nd* time_nd, nvblox::Pointcloud* out,
-                   std::shared_ptr<nvblox::CudaStream> stream, nvblox::Time* max_time_ms) {
+                   std::shared_ptr<nvblox::CudaStream> stream, nvblox::Time* max_time_ms,
+                   int holdout_every = 0, std::vector<nvblox::Vector3f>* held = nullptr) {
   const size_t n = pts_nd.shape.empty() ? 0 : static_cast<size_t>(pts_nd.shape[0]);
   const float* p = pts_nd.as<float>();
   const bool has_time = time_nd && time_nd->count() == n;
@@ -212,6 +214,11 @@ bool cloudToNvblox(const dm::Nd& pts_nd, const dm::Nd* time_nd, nvblox::Pointclo
   for (size_t k = 0; k < n; ++k) {
     const float x = p[3 * k], y = p[3 * k + 1], z = p[3 * k + 2];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
+    // evaluation only: a fixed pseudo-random 1/holdout_every of the points is not integrated
+    if (holdout_every > 0 && held && ((static_cast<uint32_t>(k) * 2654435761u) >> 8) % holdout_every == 0) {
+      held->emplace_back(x, y, z);
+      continue;
+    }
     pts.emplace_back(x, y, z);
     if (has_time) {
       const float t_s = time_nd->as<float>()[k];
@@ -236,6 +243,15 @@ bool cloudToNvblox(const dm::Nd& pts_nd, const dm::Nd* time_nd, nvblox::Pointclo
   stream->synchronize();
   return true;
 }
+
+// Held-out lidar points (lidar_holdout_every) against the TSDF voxel that contains each of them, after the frame
+// was integrated without them. Range bins [0.3-2.5, 2.5-5, 5-10, 10-max] m.
+//   found: the voxel exists and has weight > 0;  near: found and |distance| < 1 voxel;
+//   free: found and distance >= 0.9 truncation (the map says "free" at a measured surface).
+struct HoldoutStats {
+  static constexpr int kBins = 4;
+  double n[kBins] = {}, found[kBins] = {}, near[kBins] = {}, free[kBins] = {}, abs_sum[kBins] = {}, eval_ms = 0;
+};
 
 // ------------------------------------------------------------------------------------------------ node
 class MappingDoraNode {
@@ -410,6 +426,7 @@ class MappingDoraNode {
     float clearing_z{0.f};
     double integrate_ms{0}, bev_ms{0}, loop1_ms{0}, soft_bev_ms{0}, soft_integrate_ms{0};
     uint32_t prior_counts[3]{0, 0, 0};  // prior columns: filled, fused, contradicted cells
+    HoldoutStats holdout;
     // feature_map (soft layer on the BEV grid), empty when no soft maps were integrated
     std::vector<std::string> soft_channels;
     std::vector<uint16_t> soft_floor, soft_colmax, soft_weight;
@@ -501,6 +518,10 @@ class MappingDoraNode {
     lidar_vfov_rad_ = P_.f("lidar.lidar.vertical_fov_rad", P_.f("lidar_vertical_fov_rad", 2.094395f));
     lidar_min_range_ = P_.f("lidar.lidar.min_valid_range_m", P_.f("lidar_min_valid_range_m", 0.3f));
     lidar_mc_ = P_.b("lidar.lidar.use_lidar_motion_compensation", P_.b("use_lidar_motion_compensation", false));
+    lidar_footprint_ = P_.b("lidar_footprint_fill", false);
+    lidar_holdout_every_ = P_.i("lidar_holdout_every", 0);
+    if (lidar_footprint_ && lidar_mc_)
+      throw std::runtime_error("lidar_footprint_fill does not do motion compensation: set use_lidar_motion_compensation false");
     prior_layer_cake_path_ = P_.s("prior_layer_cake_path", "");
     prior_fill_enabled_ = P_.b("prior_fill_enabled", true);
     prior_xyz_yaw_ = {0.0, 0.0, 0.0, 0.0};
@@ -782,7 +803,8 @@ class MappingDoraNode {
         auto pts = lidar_msg->body["points"].nd();
         std::optional<dm::Nd> tnd;
         if (lidar_msg->body.has("time")) tnd = lidar_msg->body["time"].nd();
-        if (cloudToNvblox(pts, tnd ? &*tnd : nullptr, &cloud, lidar_stream_, &scan_duration_ms)) {
+        std::vector<nvblox::Vector3f> held;
+        if (cloudToNvblox(pts, tnd ? &*tnd : nullptr, &cloud, lidar_stream_, &scan_duration_ms, lidar_holdout_every_, &held)) {
           bool do_mc = lidar_mc_;
           std::optional<nvblox::Transform> T_end;
           std::optional<nvblox::Time> duration;
@@ -800,13 +822,25 @@ class MappingDoraNode {
             }
           }
           mapper_->applyTsdfSettings(lidar_integ_, true);
-          mapper_->integrateLidar(cloud, T_L_S, lidar_, do_mc, T_end, duration);
+          if (lidar_footprint_) {
+            lidarFootprintDepthImage(cloud, lidar_, voxel_size_, &lidar_fp_image_, &lidar_fp_keys_, *lidar_stream_);
+            mapper_->mapper().integrateDepth(lidar_fp_image_, T_L_S, lidar_);
+          } else {
+            mapper_->integrateLidar(cloud, T_L_S, lidar_, do_mc, T_end, duration);
+          }
+          lidar_held_ = std::move(held);
+          lidar_held_T_L_S_ = T_L_S;
           if (stamp_for_map == 0) stamp_for_map = ns;
           std::lock_guard<std::mutex> lock(inbox_mu_);
           if (pending_lidar_ == lidar_msg) pending_lidar_.reset();
         }
       }
       integrate_ms += msSince(t0);
+    }
+    HoldoutStats holdout;
+    if (!lidar_held_.empty()) {
+      holdout = evalHoldout();
+      lidar_held_.clear();
     }
 
     // soft maps paint the TSDF after the geometry, like the ROS node's color step
@@ -868,6 +902,7 @@ class MappingDoraNode {
     }
     job.integrate_ms = integrate_ms;
     job.soft_integrate_ms = soft_integrate_ms;
+    job.holdout = holdout;
     job.bev_ms = bev_timing.bev_ms;
     if (prior_columns_) std::copy(prior_columns_->last, prior_columns_->last + 3, job.prior_counts);
     if (soft_ && !soft_channels_.empty() && job.maps.width > 0) {
@@ -1552,6 +1587,18 @@ class MappingDoraNode {
       meta->set_float("dyn_tracks", dyn_side.tracks);
       meta->set_float("dyn_confirmed", dyn_side.confirmed);
     }
+    if (lidar_holdout_every_ > 0) {
+      const HoldoutStats& h = job->holdout;
+      for (int b = 0; b < HoldoutStats::kBins; ++b) {
+        const std::string k = std::to_string(b);
+        meta->set_float("ho_n_" + k, h.n[b]);
+        meta->set_float("ho_found_" + k, h.found[b]);
+        meta->set_float("ho_near_" + k, h.near[b]);
+        meta->set_float("ho_free_" + k, h.free[b]);
+        meta->set_float("ho_abs_sum_" + k, h.abs_sum[b]);
+      }
+      meta->set_float("ho_eval_ms", h.eval_ms);
+    }
     node_.send("local_map", msg, std::move(meta));
     if (!job->soft_channels.empty()) sendFeatureMap(*job, origin);
     if (!job->mask_channels.empty()) sendMaskMap(*job, origin);
@@ -1689,6 +1736,47 @@ class MappingDoraNode {
   double depth_ignore_bottom_fraction_{0.0}, mapper_rate_hz_{20.0}, clear_rate_hz_{20.0};
   bool tf_fallback_to_latest_{true}, use_lidar_{true}, lidar_mc_{false};
   int lidar_w_{360}, lidar_h_{90};
+  bool lidar_footprint_{false};
+  int lidar_holdout_every_{0};
+  nvblox::DepthImage lidar_fp_image_{nvblox::MemoryType::kDevice};
+  nvblox::device_vector<unsigned long long> lidar_fp_keys_;
+  std::vector<nvblox::Vector3f> lidar_held_;
+  nvblox::Transform lidar_held_T_L_S_;
+
+  HoldoutStats evalHoldout() {
+    const auto t0 = Clock::now();
+    HoldoutStats h;
+    std::vector<nvblox::Vector3f> pos;
+    std::vector<int> bin;
+    for (const nvblox::Vector3f& p : lidar_held_) {
+      const float r = p.norm();
+      if (r < lidar_min_range_ || r > lidar_integ_.max_integration_distance_m) continue;
+      pos.push_back(lidar_held_T_L_S_ * p);
+      bin.push_back(r < 2.5f ? 0 : r < 5.f ? 1 : r < 10.f ? 2 : 3);
+    }
+    if (!pos.empty()) {
+      nvblox::device_vector<nvblox::Vector3f> pos_d;
+      pos_d.copyFromAsync(pos, *lidar_stream_);
+      nvblox::device_vector<nvblox::TsdfVoxel> vox_d;
+      nvblox::device_vector<bool> ok_d;
+      mapper_->mapper().tsdf_layer().getVoxelsGPU(pos_d, &vox_d, &ok_d, lidar_stream_.get());
+      const std::vector<nvblox::TsdfVoxel> vox = vox_d.toVectorAsync(*lidar_stream_);
+      const std::vector<bool> ok = ok_d.toVectorAsync(*lidar_stream_);
+      lidar_stream_->synchronize();
+      const float trunc = lidar_integ_.truncation_distance_vox * voxel_size_;
+      for (size_t i = 0; i < pos.size(); ++i) {
+        const int b = bin[i];
+        h.n[b] += 1;
+        if (!ok[i] || vox[i].weight <= 0.f) continue;
+        h.found[b] += 1;
+        h.abs_sum[b] += std::fabs(vox[i].distance);
+        if (std::fabs(vox[i].distance) < voxel_size_) h.near[b] += 1;
+        if (vox[i].distance >= 0.9f * trunc) h.free[b] += 1;
+      }
+    }
+    h.eval_ms = msSince(t0);
+    return h;
+  }
   float lidar_below_deg_{0.f}, lidar_above_deg_{0.f}, lidar_vfov_rad_{2.094395f}, lidar_min_range_{0.3f};
   IntegratorSettings lidar_integ_;
   std::vector<std::string> camera_names_;

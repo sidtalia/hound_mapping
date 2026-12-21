@@ -38,6 +38,7 @@ add_library(hound_mapping_core
   cuda/soft_appearance_integrator.cu
   cuda/soft_feature_map.cu
   cuda/mask_map.cu
+  cuda/lidar_footprint_image.cu
 )
 target_include_directories(hound_mapping_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -122,6 +123,12 @@ add_executable(terrain_hugger_check self_test/terrain_hugger_check.cu)
 target_include_directories(terrain_hugger_check PRIVATE include)
 set_target_properties(terrain_hugger_check PROPERTIES CUDA_ARCHITECTURES "87")
 
+# Pre-run check: footprint-filled lidar image (real pixels = nvblox conversion, fills = CPU rule).
+add_executable(lidar_footprint_check self_test/lidar_footprint_check.cu)
+target_link_libraries(lidar_footprint_check hound_mapping_core nvblox::nvblox_lib)
+set_target_properties(lidar_footprint_check PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "87")
+target_compile_options(lidar_footprint_check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+
 add_executable(layercake_to_bev src/layercake_to_bev.cpp)
 target_link_libraries(layercake_to_bev
   hound_mapping_core
@@ -165,7 +172,7 @@ endif()
 
 install(TARGETS
   hound_mapping_core mapping_node smoke_rail_mapper layercake_to_mesh_node
-  layercake_to_bev soft_feature_check mask_map_check terrain_hugger_check dyn_tracker_check
+  layercake_to_bev soft_feature_check mask_map_check terrain_hugger_check dyn_tracker_check lidar_footprint_check
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}
