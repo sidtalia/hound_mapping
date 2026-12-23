@@ -20,11 +20,13 @@ Stamps are integer nanoseconds in `stamp_ns`.
 | `map_clear` | any | Empties the TSDF. |
 | `save_layer_cake` | any | Saves the LayerCake to `layer_cake_path`, and the `<stem>.map_odom.yaml` sidecar if `save_map_odom_tf`. |
 | `soft_maps` | `soft_maps` | From `dora_yoloe`: `channels` (prompt per channel), `prompt_version`, `cameras`: list of `{name, stamp (s), maps f16[C,H,W], K f64[3,3]}`. Only with `use_soft_maps: true`. |
+| `mask_bits` | `mask_bits` | From `dora_yoloe` (`outputs: [mask_bits]`): `channels` (at most 64, bit c = `channels[c]`), `prompt_version`, `cameras`: list of `{name, stamp (s), bits u64[H,W], K f64[3,3]}`. Only with `use_mask_maps: true`. |
 
 | Output id | Type | Body |
 |---|---|---|
 | `local_map` | `local_map` | `stamp_ns`, `frame_id`, `resolution`, `width`, `height`, `origin f64[3]`, `elevation f32[H,W]`, `costmap f32[H,W]` |
 | `feature_map` | `feature_map` | Same grid and stamp as `local_map`, after soft maps arrived: `channels`, `floor f16[C,H,W]`, `column_max f16[C,H,W]`, `weight f16[H,W]` |
+| `mask_map` | `mask_map` | Same grid and stamp as `local_map`, after mask bits arrived: `channels`, `floor_bits u64[H,W]`, `column_bits u64[H,W]`, `weight f32[H,W]`, optional `floor_logodds i8[C,H,W]` (`mask_publish_logodds: true`) |
 
 The metadata of `local_map` holds the timings: `integrate_ms bev_ms inpaint_ms slope_ms colorize_ms loop1_ms loop2_ms serialize_ms`.
 
@@ -60,6 +62,27 @@ python3 dora/view_feature_maps.py /root/colcon_ws/hound_mapping_dora_runs/viz/NA
 The viewer shows one frame at a time. Use the controls to pick the frame, the layer (floor, column_max, cost, elevation) and the feature.
 
 `self_test/soft_feature_check` checks the layer against nvblox's own 128-channel `FeatureLayer` on a synthetic scene (bit-equal first 8 channels), and checks the BEV readout.
+
+## Mask layer (dora only)
+
+With `use_mask_maps: true`, the node fuses YOLOE instance masks of up to 64 prompts onto the TSDF surface.
+One prompt is one bit of a uint64 per pixel (`mask_bits` input), and one int8 log-odds per voxel (`MaskMap`, `include/hound_mapping/mask_map.hpp`, `cuda/mask_map.cu`).
+A voxel is 64 int8 values and a float weight, 68 bytes.
+
+- Update (occupancy-map rule, OctoMap defaults): a voxel seen by the camera gets `+logit(mask_prob_hit) * w` for every prompt whose bit is set at its pixel, and `+logit(mask_prob_miss) * w` (negative) for every other prompt; then clamped to `[logit(mask_prob_min), logit(mask_prob_max)]` and rounded. Units: 1/32 nat.
+- Defaults: `mask_prob_hit 0.7`, `mask_prob_miss 0.4`, `mask_prob_min 0.12`, `mask_prob_max 0.97`, `mask_prob_threshold 0.5`.
+- `w` = the nvblox weighting function `mask_weighting_mode` (default `linear_with_max`, the lidar's: 1 up to 1 m, then 1/depth).
+- The mask is read at the nearest grid pixel, never interpolated. The YOLOE grid `K` puts pixel centres on integer coordinates, so the pixel is `floor(u + 0.5)`.
+- Order in a drain: depth, lidar, soft maps, then mask bits. Frame: `mask_frame_template` (default: `soft_frame_template`). Integrator geometry: the camera's color settings, except `mask_sphere_tracing_ray_subsampling_factor` (default 1).
+- A new prompt list empties the mask layer. `map_clear` and the radius clear also clear it.
+- `mask_map.floor_bits`: bit c set when the log-odds of prompt c in the closest weighted voxel around the BEV floor is above `logit(mask_prob_threshold)`. `column_bits`: the OR over the weighted voxels of the cell column (`elev_z_min_rel` to `elev_z_max_rel`). `weight`: weight of the floor voxel (0 = nothing at the floor). Voxels count as weighted from `mask_weight_min` (default 1e-3).
+
+```bash
+dora/run_bag_dora.sh NAME MASK=1 PROMPTS_FILE=prompts.txt MASK_CONF=0.1 SPEED=0.5 DELAY_S=40 FEATURE_SAVE_EVERY_S=5
+```
+
+`self_test/mask_map_check` integrates 12 frames of a synthetic scene and checks every updated voxel against a CPU reference (weight, all 64 channels, nearest pixel), the clamps, the BEV bits (bit 63 included), clear, and prints the integration time.
+Build with `-DCMAKE_BUILD_TYPE=Release` like the main build: without a build type, an nvblox debug check in the lidar path (`Image<float>` move, `stride_bytes % sizeof`) aborts the node.
 
 ## Not ported yet
 
