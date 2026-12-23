@@ -30,8 +30,14 @@ hound_mapping/
   msg/           LocalMap.msg
   scripts/       generate_rail_dataset.py, viser_rail_compare.py
   sim/           heightfield camera + rail dataset I/O
-  data/          rail_sim datasets (built locally; gitignored)
+  hound_prior/   Python, runtime: prior tile grid, class table, slicer, compose, 3x3 tile loader
+  utilities/     offline map processing: tile builder + readers (hound_prior_build), tools/, configs/, self_test/
+  data/          rail_sim datasets, prior data (built locally; gitignored)
 ```
+
+Python side (`pyproject.toml`, separate from the colcon build): on the robot `pip install -e .` (numpy, pyyaml,
+scipy only); on a workstation `pip install -e ".[all]"` or just the readers needed, e.g. `".[build,dxf]"`.
+See `utilities/README.md`.
 
 Config / bring-up: `hound_core` (`SSoT.yaml` → `nvblox.*`, launch `backend: hound`).
 
