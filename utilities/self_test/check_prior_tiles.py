@@ -230,8 +230,43 @@ check("compose L1 inside: geometry from cad (40.0)", src[d["win_geometry"]] == "
       f"{src[d['win_geometry']]} {d['elev']:.3f}")
 check("compose L1 inside: semantics from dem (within 0.3 m, listed first)", src[d["win_semantics"]] == "dem", src[d["win_semantics"]])
 d = wat(w, 9.5, 1 + 0.3 * 3 + 0.15)
-check("compose stairs: dem 1.2 m below -> cad keeps 'stairs'", CL.items[d["label"]]["name"] == "stairs" and d["stairs_logodds"] > 4,
+# conf 4.6 nats is capped at +64 / 32 = 2.0 nats so that live evidence can always win
+check("compose stairs: dem 1.2 m below -> cad keeps 'stairs'", CL.items[d["label"]]["name"] == "stairs" and d["stairs_logodds"] == 2.0,
       f"{CL.items[d['label']]['name']} stairs_logodds {d['stairs_logodds']:.1f}")
+K = CL.concepts.index
+
+
+def bits_at(w, x, y):
+    E, N = model_to_utm(x, y)
+    return w["bits_logodds"][:, int((N - w["N0"]) // w["res"]), int((E - w["E0"]) // w["res"])]
+
+
+b = bits_at(w, 9.5, 1 + 0.3 * 3 + 0.15)
+check("bits stairs: +stairs, -ramp/-grass, 0 for what the prior does not know (person, bike_rack, carpet)",
+      b[K("stairs")] == 64 and b[K("ramp")] < 0 and b[K("grass")] < 0
+      and b[K("person")] == 0 and b[K("bike_rack")] == 0 and b[K("carpet")] == 0,
+      f"stairs {b[K('stairs')]} ramp {b[K('ramp')]} grass {b[K('grass')]} person {b[K('person')]}")
+b = bits_at(w, 14.0, 4.0)
+check("bits outside grass (material vote): +grass 74 (2.3 nats * 32) capped at 64, -sidewalk -74, 0 tall_grass",
+      b[K("grass")] == 64 and b[K("sidewalk")] == -74 and b[K("tall_grass")] == 0,
+      f"grass {b[K('grass')]} sidewalk {b[K('sidewalk')]} tall_grass {b[K('tall_grass')]}")
+check("prior cap [-110, +64]: live at its clamp (-64 / +111, bit = log-odds > 0) overrules any prior",
+      (CL.prior_lo, CL.prior_hi) == (-110, 64) and CL.prior_hi + (-64) <= 0 and CL.prior_lo + 111 > 0,
+      f"{CL.prior_lo} {CL.prior_hi}")
+lo_all = w["bits_logodds"].astype(int)
+check("prior cap holds over the whole window", lo_all.min() >= -110 and lo_all.max() <= 64, f"{lo_all.min()} {lo_all.max()}")
+v5 = [l.split("\t")[0] for l in """paved road\tpaved walkway\tzebra crossing\tkerb\tcurb ramp\taccess ramp\tcrushed stone
+dirt trail\tmuddy path\tsandy ground\tmulch bed\tgrass\tlong grass\twater\ttiled floor\tarea rug\tsteps\tmoving staircase
+wall\tceiling\tlarge window\tchain-link fence\tmetal railing\tconcrete pillar\tdouble door\tglass doors\televator
+fence gate\tdoor handle\tpush button\ttrees\tslender trunk\tgreen bush\tpotted plant\tlog\tlarge rock\tclouds\tperson
+bicycle\tscooter\tcar\ttruck\tbus\tdog\tlight pole\tstreet lamp\ttraffic sign\tsignboard\ttraffic light\ttraffic cone
+bollard\tpark bench\tgarbage bin\trow of metal hoops\tchair\tcoffee table\tcouch\tshelving unit\tstorage cabinet
+reception desk\tstorage box\ttrolley\twhiteboard\tlight switch""".replace("\n", "\t").split("\t")]
+idx = CL.bit_index(v5)
+check("bit_index: the 64 v5 phrases are concepts 0..63 in order", len(v5) == 64 and (idx == np.arange(64)).all(), str(idx))
+idx = CL.bit_index(["shelf", "Tree Trunk", "bike rack", "skateboard"])
+check("bit_index: old phrases resolve, unknown phrase gets no prior",
+      list(idx) == [K("shelf"), K("tree_trunk"), K("bike_rack"), -1], str(idx))
 d = wat(w, 14.0, 4.0)
 check("compose outside: dem (40.2), grass log-odds +2.3", src[d["win_geometry"]] == "dem" and abs(d["elev"] - 40.2) < 1e-3
       and abs(d["grass_logodds"] - 2.3) < 1e-3, f"{src[d['win_geometry']]} {d['elev']:.3f} grass {d['grass_logodds']:.2f}")
