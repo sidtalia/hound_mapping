@@ -3,7 +3,8 @@
 seconds as npz. For feature_map: one stats row per map in features.jsonl, and the last one as last_feature_map.npz.
 With feature_save_every_s > 0, the first feature_map of every feature_save_every_s bag seconds is also saved with its
 local_map as frames/<stamp_ns>.npz (elevation f16, costmap u8, observed u8 when the node sends it, floor/column_max/weight
-f16, channels) for view_feature_maps.py. mask_map: one row per map in masks.jsonl (cells per bit), the last one as
+f16, channels) for view_feature_maps.py. With the mapper's dynamic-agent sidecar: dyn_occupancy in maps/<ns>.npz and
+every map's tracks in dyn_tracks.npz (rows: stamp_ns, id, cls, confirmed, x y yaw v omega, pos_sigma, z, height). mask_map: one row per map in masks.jsonl (cells per bit), the last one as
 last_mask_map.npz, and with feature_save_every_s > 0 also frames/<stamp_ns>_mask.npz (floor_bits, column_bits u64; or
 word u64 + outputs when the node runs with a mask readout sidecar).
 Config: JSON named by $HOUND_SINK_CONFIG: {"out_dir": ..., "save_every_s": 1.0, "feature_save_every_s": 0}"""
@@ -24,6 +25,7 @@ every = int(float(cfg.get("save_every_s", 1.0)) * 1e9)
 feat_every = int(float(cfg.get("feature_save_every_s", 0)) * 1e9)
 if feat_every:
     (out / "frames").mkdir(exist_ok=True)
+dyn_rows, dyn_stamps, dyn_counts = [], [], []  # dynamic-agent sidecar of every local_map
 recent = {}  # stamp_ns -> local_map body, to pair with the feature_map of the same stamp (sent right after it)
 # "fast_frames": true (for videos: a mask frame per map): frames/*_mask.npz written by 4 threads at zlib level 1, and the
 # last 32 local maps kept for pairing, so the sink keeps up with the mapper
@@ -138,7 +140,15 @@ for ev in Node():
         bucket = ns // every
         np.savez_compressed(out / "maps" / f"{ns}.npz", elevation=b["elevation"], costmap=b["costmap"], origin=b["origin"], resolution=b["resolution"],
                             **({"observed": b["observed"].astype(np.uint8)} if "observed" in b else {}),
-                            **({"elevation_std": b["elevation_std"]} if "elevation_std" in b else {}))
+                            **({"elevation_std": b["elevation_std"]} if "elevation_std" in b else {}),
+                            **({"dyn_occupancy": b["dyn_occupancy"]} if "dyn_occupancy" in b else {}))
+    if "dyn_tracks" in b:  # every map's tracks (at the map stamp) -> dyn_tracks.npz at the end
+        tr = b["dyn_tracks"]
+        nT = len(tr["id"])
+        dyn_rows.append(np.column_stack([np.full(nT, ns, np.float64), tr["id"], tr["cls"], tr["confirmed"], tr["state"].reshape(nT, 5),
+                                         tr["pos_sigma"], tr["z"], tr["height"]]) if nT else np.zeros((0, 12)))
+        dyn_stamps.append(ns)
+        dyn_counts.append(nT)
 if last_feat is not None:
     np.savez_compressed(out / "last_feature_map.npz", **{k: last_feat[k] for k in ("stamp_ns", "origin", "resolution", "floor", "column_max", "weight")},
                         channels=np.array(last_feat["channels"]))
@@ -148,4 +158,9 @@ if last_mask is not None:
                         channels=np.array(lb["channels"]))
 if fast:
     pool.shutdown(wait=True)
+if dyn_stamps:
+    np.savez_compressed(out / "dyn_tracks.npz", stamps=np.array(dyn_stamps, np.int64), counts=np.array(dyn_counts, np.int64),
+                        rows=np.concatenate(dyn_rows),
+                        columns=np.array(["stamp_ns", "id", "cls", "confirmed", "x", "y", "yaw", "v", "omega", "pos_sigma", "z", "height"]),
+                        classes=np.array(["person", "bicycle", "car", "truck"]))
 print("SINK_DONE maps", n, "feature_maps", nf, "mask_maps", nm, "frames", nsaved, flush=True)

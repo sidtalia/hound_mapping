@@ -13,6 +13,8 @@ Stamps are the message header stamps (stamp_ns, exact). Messages leave in bag-ti
 (drive it with a dora timer tick). Config: JSON file named by $HOUND_BAG_SOURCE_CONFIG:
   {"bag": dir, "cameras": ["camera_front", ...], "lidar_topic": "/livox/cloud", "odom_topic": "/ekf/odometry",
    "speed": 1.0, "start_s": 0, "duration_s": 0, "color": false}
+Optional "lidar_delta": npz from hound_mujoco tools/dyn_inject.py (injected dynamic agents): for each lidar scan with a
+matching header stamp, points rep_idx are replaced by rep_xyz and add_xyz / add_time are appended (livox_frame).
 """
 import json
 import os
@@ -65,6 +67,34 @@ def cloud(m):
     return pts, (col(tf).astype(np.float32) if tf else None)
 
 
+DELTA = None
+if cfg.get("lidar_delta"):
+    _d = np.load(cfg["lidar_delta"])
+    DELTA = {k: _d[k] for k in ("rep_off", "rep_idx", "rep_xyz", "add_off", "add_xyz", "add_time")}
+    DELTA["index"] = {int(s_): i for i, s_ in enumerate(_d["stamp_ns"])}
+    print(f"[bag_source] lidar_delta {cfg['lidar_delta']}: {len(DELTA['index'])} scans, "
+          f"{len(DELTA['rep_idx'])} replaced, {len(DELTA['add_xyz'])} added points", flush=True)
+delta_applied = 0
+
+
+def apply_delta(ns, pts, tm):
+    """injected agents: replace the points that hit them, append the sky-fill points"""
+    global delta_applied
+    i = DELTA["index"].get(ns)
+    if i is None:
+        return pts, tm
+    a0, a1 = DELTA["rep_off"][i], DELTA["rep_off"][i + 1]
+    pts = pts.copy()
+    pts[DELTA["rep_idx"][a0:a1]] = DELTA["rep_xyz"][a0:a1]
+    b0, b1 = DELTA["add_off"][i], DELTA["add_off"][i + 1]
+    if b1 > b0:
+        pts = np.concatenate([pts, DELTA["add_xyz"][b0:b1]])
+        if tm is not None:
+            tm = np.concatenate([tm, DELTA["add_time"][b0:b1]])
+    delta_applied += 1
+    return pts, tm
+
+
 def build_stream():
     topics = {LIDAR: "lidar", ODOM: "odom", "/tf_static": "tf"}
     for c in CAMS:
@@ -108,6 +138,8 @@ def emit(kind, m):
                                       "pose": np.array([p.x, p.y, p.z, q.w, q.x, q.y, q.z], np.float64)})
     elif kind == "lidar":
         pts, tm = cloud(m)
+        if DELTA is not None:
+            pts, tm = apply_delta(stamp_ns(m.header), pts, tm)
         body = {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id, "points": pts}
         if tm is not None:
             body["time"] = tm
@@ -154,7 +186,7 @@ for ev in node:
             nxt = next(stream, None)
             if nxt is None:
                 done = True
-                print("BAG_SOURCE_DONE", sent, flush=True)
+                print("BAG_SOURCE_DONE", sent, "lidar_delta_applied", delta_applied, flush=True)
                 break
         t, kind, m = nxt
         if t_bag0 is None:

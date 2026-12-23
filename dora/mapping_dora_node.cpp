@@ -31,6 +31,12 @@
 //                      optional "floor_logodds": i1[C,H,W] (mask_publish_logodds)} (see MaskMap::toBev).
 //                      With mask_readout_file: "outputs": [str] ("<name>@<region>") and "word": u8[H,W] (uint64,
 //                      bit k = outputs[k]) in place of floor_bits / column_bits (see MaskReadout, MaskMap::toBevWord)
+//   local_map sidecar with dyn.enabled (dynamic agents, DynTracker on its own thread from lidar + mask_bits instance
+//                      words): "dyn_occupancy": u1[H,W] (255 = agent footprint at the map stamp, lower = predicted
+//                      footprint over dyn.horizon_s), "dyn_classes": "person,bicycle,car,truck", "dyn_tracks":
+//                      {"id": i4[T], "cls": i1[T], "confirmed": u1[T], "state": f4[T,5] (x y yaw v omega at the map
+//                      stamp, odom), "pos_sigma": f4[T], "size": f4[T,3], "z": f4[T] (ground), "height": f4[T]};
+//                      timings dyn_* in the metadata
 //
 // Config: YAML file from $HOUND_MAPPING_CONFIG (or argv[1]); flat or nested keys, same names as the ROS node's
 // parameters ("ros2 param dump" output works as is). Not ported yet: color and people-mask integration, debug
@@ -45,10 +51,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -60,6 +68,7 @@
 #include <opencv2/core.hpp>
 
 #include "dora_msg.hpp"
+#include "hound_mapping/dyn_tracker.hpp"
 #include "hound_mapping/elevation_cost.hpp"
 #include "hound_mapping/lethal_overlay_gpu.hpp"
 #include "hound_mapping/prior_bev_gpu.hpp"
@@ -325,6 +334,12 @@ class MappingDoraNode {
     }
     worker_ = std::thread([this] { workerLoop(); });
     publisher_ = std::thread([this] { publishLoop(); });
+    if (dyn_enabled_) {
+      dyn_ = std::make_unique<DynTracker>(dyn_cfg_);
+      dyn_thread_ = std::thread([this] { dynLoop(); });
+      std::cerr << "[hound_mapping_dora] dynamic agents on (frames " << dyn_frame_template_ << ", horizon "
+                << dyn_cfg_.horizon_s << " s, coast " << dyn_cfg_.max_coast_s << " s)\n";
+    }
     std::cerr << "[hound_mapping_dora] ready: cameras=" << camera_names_.size() << " lidar=" << use_lidar_
               << " voxel=" << voxel_size_ << " local_map=" << local_map_size_m_ << "m mapper_hz=" << mapper_rate_hz_ << "\n";
   }
@@ -340,10 +355,22 @@ class MappingDoraNode {
       std::lock_guard<std::mutex> l2(pub_mu_);
       running_ = false;
     }
+    {
+      std::lock_guard<std::mutex> l3(dyn_mu_);
+      dyn_running_ = false;
+    }
     wake_cv_.notify_all();
     pub_cv_.notify_all();
+    dyn_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
     if (publisher_.joinable()) publisher_.join();
+    if (dyn_thread_.joinable()) dyn_thread_.join();
+    if (dyn_) {
+      std::lock_guard<std::mutex> l(dyn_stat_mu_);
+      std::cerr << "[hound_mapping_dora] dyn: " << dyn_total_scans_ << " scans, " << dyn_total_dropped_ << " dropped, mean "
+                << (dyn_total_scans_ ? dyn_total_ms_ / dyn_total_scans_ : 0.0) << " ms/scan, max " << dyn_total_max_ms_
+                << " ms\n";
+    }
   }
 
   void run() {
@@ -491,6 +518,24 @@ class MappingDoraNode {
     mask_frame_template_ = P_.s("mask_frame_template", soft_frame_template_);
     mask_ray_sub_ = P_.i("mask_sphere_tracing_ray_subsampling_factor", 1);
     mask_publish_logodds_ = P_.b("mask_publish_logodds", false);
+    dyn_enabled_ = P_.b("dyn.enabled", false);
+    dyn_frame_template_ = P_.s("dyn.frame_template", mask_frame_template_);
+    {
+      DynConfig& d = dyn_cfg_;
+      auto F = [&](const char* k, float* v) { *v = P_.f(std::string("dyn.") + k, *v); };
+      auto D = [&](const char* k, double* v) { *v = P_.num(std::string("dyn.") + k, *v); };
+      auto I = [&](const char* k, int* v) { *v = P_.i(std::string("dyn.") + k, *v); };
+      F("min_range_m", &d.min_range_m), F("max_range_m", &d.max_range_m), F("ground_clear_m", &d.ground_clear_m);
+      F("max_height_m", &d.max_height_m), F("ground_window_m", &d.ground_window_m), D("ground_every_s", &d.ground_every_s);
+      D("mask_window_s", &d.mask_window_s), D("max_wait_s", &d.max_wait_s), I("mask_keep", &d.mask_keep);
+      F("range_gap_m", &d.range_gap_m), F("cluster_frac", &d.cluster_frac), F("merge_m", &d.merge_m);
+      F("gate_margin_m", &d.gate_margin_m), F("static_margin_m", &d.static_margin_m), I("gate_min_pts", &d.gate_min_pts);
+      D("gate_only_max_s", &d.gate_only_max_s), F("assoc_chi2", &d.assoc_chi2), F("assoc_max_m", &d.assoc_max_m);
+      I("confirm_hits", &d.confirm_hits), I("tentative_max_miss", &d.tentative_max_miss), D("max_coast_s", &d.max_coast_s);
+      F("max_sigma_m", &d.max_sigma_m), F("horizon_s", &d.horizon_s), F("horizon_step_s", &d.horizon_step_s);
+      F("max_inflate_m", &d.max_inflate_m);
+      dyn_max_queue_ = P_.i("dyn.max_queue", 8);
+    }
     mask_readout_file_ = P_.s("mask_readout_file", "");
     mask_readout_.above_margin_m = P_.f("mask_above_margin_m", 0.25f);  // > TSDF truncation band (painted by the layer)
     if (!mask_readout_file_.empty()) loadMaskReadout(mask_readout_file_);
@@ -522,9 +567,11 @@ class MappingDoraNode {
       if (lethal_mask_loaded_ && applyLethalOverlayPose())  // like the ROS node's onTfStatic
         finish_extractor_->setLethalOverlay(lethal_overlay_.get());
     } else if (id == "lidar") {
+      auto sp = std::make_shared<dm::Message>(std::move(msg));  // shared by the mapper and the dyn thread (read only)
+      if (dyn_) pushDyn(sp, false);
       if (!use_lidar_) return;
       std::lock_guard<std::mutex> lock(inbox_mu_);
-      pending_lidar_ = std::make_shared<dm::Message>(std::move(msg));
+      pending_lidar_ = std::move(sp);
       requestDrain();
     } else if (id == "soft_maps") {
       if (!soft_) return;
@@ -532,9 +579,11 @@ class MappingDoraNode {
       pending_soft_ = std::make_shared<dm::Message>(std::move(msg));
       requestDrain();
     } else if (id == "mask_bits") {
+      auto sp = std::make_shared<dm::Message>(std::move(msg));
+      if (dyn_) pushDyn(sp, true);
       if (!mask_) return;
       std::lock_guard<std::mutex> lock(inbox_mu_);
-      pending_mask_ = std::make_shared<dm::Message>(std::move(msg));
+      pending_mask_ = std::move(sp);
       requestDrain();
     } else if (id == "map_clear") {
       std::lock_guard<std::mutex> lock(wake_mu_);
@@ -1232,6 +1281,219 @@ class MappingDoraNode {
     return false;
   }
 
+  // ---- dynamic agents (dyn thread: DynTracker; publish thread: sidecar)
+  void pushDyn(const std::shared_ptr<dm::Message>& m, bool is_mask) {
+    {
+      std::lock_guard<std::mutex> lock(dyn_mu_);
+      auto& q = is_mask ? dyn_masks_in_ : dyn_scans_in_;
+      q.push_back(m);
+      while (static_cast<int>(q.size()) > dyn_max_queue_) {  // the dyn thread fell behind: drop the oldest
+        q.pop_front();
+        std::lock_guard<std::mutex> l2(dyn_stat_mu_);
+        ++dyn_dropped_, ++dyn_total_dropped_;
+      }
+    }
+    dyn_cv_.notify_one();
+  }
+
+  /// T_odom_frame at stamp (pose buffer x static chain), double precision.
+  bool poseOf(const std::string& frame, int64_t stamp_ns, Eigen::Isometry3d* T) {
+    Eigen::Isometry3d T_odom_base, T_base_f;
+    if (!odom_.pose_at(stamp_ns, &T_odom_base, tf_fallback_to_latest_)) return false;
+    if (!T_base_of(frame, &T_base_f)) return false;
+    *T = T_odom_base * T_base_f;
+    return true;
+  }
+
+  void dynLoop() {
+    std::vector<Eigen::Vector3f> pts;
+    while (true) {
+      std::deque<std::shared_ptr<dm::Message>> scans, masks;
+      std::optional<DynGround> ground;
+      {
+        std::unique_lock<std::mutex> lock(dyn_mu_);
+        dyn_cv_.wait(lock, [this] {
+          return !dyn_running_ || !dyn_scans_in_.empty() || !dyn_masks_in_.empty() || dyn_ground_in_.has_value();
+        });
+        if (!dyn_running_) return;
+        scans.swap(dyn_scans_in_);
+        masks.swap(dyn_masks_in_);
+        ground.swap(dyn_ground_in_);
+      }
+      try {
+        if (ground) dyn_->setGround(ground->stamp_s, ground->ox, ground->oy, ground->res, ground->W, ground->H, ground->elev.data());
+        double now = 0;
+        for (const auto& m : masks) dynAddMask(*m);
+        std::vector<DynTracker::Result> res;
+        for (const auto& m : scans) {
+          dynAddScan(*m, &pts, &now);
+          auto r = dyn_->drain(now);
+          res.insert(res.end(), std::make_move_iterator(r.begin()), std::make_move_iterator(r.end()));
+        }
+        if (scans.empty()) {
+          auto r = dyn_->drain(0.0);
+          res.insert(res.end(), std::make_move_iterator(r.begin()), std::make_move_iterator(r.end()));
+        }
+        {
+          std::lock_guard<std::mutex> l(dyn_snap_mu_);
+          dyn_snap_ = dyn_->tracks();
+        }
+        std::lock_guard<std::mutex> l(dyn_stat_mu_);
+        for (const auto& r : res) {
+          const double ms = r.tim.transform_ms + r.tim.ground_ms + r.tim.process_ms;
+          dyn_ms_ += ms, dyn_total_ms_ += ms;
+          dyn_max_ms_ = std::max(dyn_max_ms_, ms), dyn_total_max_ms_ = std::max(dyn_total_max_ms_, ms);
+          ++dyn_scans_, ++dyn_total_scans_;
+        }
+      } catch (const std::exception& e) {
+        warnThrottled(std::string("dyn: ") + e.what());
+      }
+    }
+  }
+
+  void dynAddMask(const dm::Message& m) {
+    std::array<int8_t, 64> cls_of;
+    cls_of.fill(-1);
+    auto chans = m.body["channels"];
+    for (size_t i = 0; i < chans.list_size() && i < 64; ++i) cls_of[i] = static_cast<int8_t>(dynClassIndex(chans.at(i).str()));
+    auto cams = m.body["cameras"];
+    for (size_t i = 0; i < cams.list_size(); ++i) {
+      auto c = cams.at(i);
+      if (!c.has("inst") || !c.has("K")) continue;
+      DynMask d;
+      d.camera = c["name"].str();
+      d.stamp = c["stamp"].f64();
+      std::string frame = dyn_frame_template_;
+      if (const auto at = frame.find("{name}"); at != std::string::npos) frame.replace(at, 6, d.camera);
+      if (!poseOf(frame, std::llround(d.stamp * 1e9), &d.T_odom_cam)) {
+        warnThrottled("dyn: no pose for " + frame);
+        continue;
+      }
+      const dm::Nd inst = c["inst"].nd();
+      if (inst.shape.size() != 2 || inst.dtype != "<u8") throw dm::Error("mask_bits inst must be <u8 [H,W], got " + inst.dtype);
+      d.H = static_cast<int>(inst.shape[0]), d.W = static_cast<int>(inst.shape[1]);
+      d.inst.assign(inst.as<uint64_t>(), inst.as<uint64_t>() + inst.count());
+      const double* k = c["K"].nd().as<double>();
+      for (int r = 0; r < 3; ++r)
+        for (int q = 0; q < 3; ++q) d.K(r, q) = k[r * 3 + q];
+      d.cls_of_prompt = cls_of;
+      dyn_->addMask(std::move(d));
+    }
+  }
+
+  void dynAddScan(const dm::Message& m, std::vector<Eigen::Vector3f>* pts, double* now) {
+    const auto t0 = Clock::now();
+    const int64_t ns = m.body["stamp_ns"].i64();
+    const std::string frame = m.body["frame_id"].str();
+    const dm::Nd P = m.body["points"].nd();
+    const float* p = P.as<float>();
+    const size_t n = P.shape.empty() ? 0 : static_cast<size_t>(P.shape[0]);
+    const float* tm = m.body.has("time") ? m.body["time"].nd().as<float>() : nullptr;
+    constexpr int kBins = 5;  // per-point pose: the scan's 0.1 s in 5 bins
+    Eigen::Isometry3f Tb[kBins];
+    Eigen::Isometry3d Tmid;
+    for (int b = 0; b < kBins; ++b) {
+      Eigen::Isometry3d T;
+      if (!poseOf(frame, ns + static_cast<int64_t>((b + 0.5) * 0.1 / kBins * 1e9), &T)) {
+        warnThrottled("dyn: no pose for " + frame);
+        return;
+      }
+      Tb[b] = T.cast<float>();
+      if (b == kBins / 2) Tmid = T;
+    }
+    const DynConfig& c = dyn_->config();
+    pts->clear();
+    pts->reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      const Eigen::Vector3f q(p[3 * i], p[3 * i + 1], p[3 * i + 2]);
+      const float r = q.norm();
+      if (!(r > c.min_range_m && r < c.max_range_m)) continue;
+      const int b = tm ? std::clamp(static_cast<int>(tm[i] / 0.1f * kBins), 0, kBins - 1) : kBins / 2;
+      pts->push_back(Tb[b] * q);
+    }
+    *now = std::max(*now, static_cast<double>(ns) * 1e-9 + 0.1);
+    dyn_->addScan(ns, *pts, Tmid.translation(), msSince(t0), static_cast<int>(n));
+  }
+
+  struct DynGround {
+    double stamp_s, ox, oy;
+    float res;
+    int W, H;
+    std::vector<float> elev;
+  };
+  struct DynSidecar {
+    double scan_ms{0}, scan_max_ms{0}, scans{0}, dropped{0}, raster_ms{0}, tracks{0}, confirmed{0};
+  };
+
+  /// Publish thread: hands the elevation to the dyn thread (ground) when due; adds the tracks and the dynamic layer at
+  /// the map stamp to the local_map body.
+  void dynSidecar(const Job& job, const cv::Mat& elev, std::vector<dm::Field>* body, DynSidecar* out) {
+    const double ts = static_cast<double>(job.stamp_ns) * 1e-9;
+    const int W = job.maps.width, H = job.maps.height;
+    if (ts - dyn_ground_sent_ >= dyn_cfg_.ground_every_s) {
+      DynGround g{ts, job.maps.origin_x, job.maps.origin_y, static_cast<float>(job.maps.resolution), W, H,
+                  std::vector<float>(reinterpret_cast<const float*>(elev.data), reinterpret_cast<const float*>(elev.data) + W * H)};
+      {
+        std::lock_guard<std::mutex> lock(dyn_mu_);
+        dyn_ground_in_ = std::move(g);
+      }
+      dyn_cv_.notify_one();
+      dyn_ground_sent_ = ts;
+    }
+    const auto t0 = Clock::now();
+    std::vector<DynTrack> tr;
+    {
+      std::lock_guard<std::mutex> l(dyn_snap_mu_);
+      tr = dyn_snap_;
+    }
+    dyn_occ_.resize(static_cast<size_t>(W) * H);
+    DynTracker::rasterize(dyn_cfg_, tr, ts, job.maps.origin_x, job.maps.origin_y, static_cast<float>(job.maps.resolution), W, H,
+                          dyn_occ_.data());
+    const int64_t T = static_cast<int64_t>(tr.size());
+    std::vector<int32_t> id(T);
+    std::vector<int8_t> cls(T);
+    std::vector<uint8_t> conf(T);
+    std::vector<float> state(5 * T), sig(T), size(3 * T), z(T), hgt(T);
+    for (int64_t i = 0; i < T; ++i) {
+      const DynTrack& k = tr[i];
+      Vec5 x = k.x;
+      Mat5 P = k.P;
+      if (ts > k.t) DynTracker::predict(dyn_cfg_.cls[k.cls], k.x, k.P, ts - k.t, &x, &P);
+      id[i] = k.id, cls[i] = static_cast<int8_t>(k.cls), conf[i] = k.confirmed;
+      for (int j = 0; j < 5; ++j) state[5 * i + j] = static_cast<float>(x(j));
+      sig[i] = static_cast<float>(std::sqrt(std::max(P(0, 0), P(1, 1))));
+      for (int j = 0; j < 3; ++j) size[3 * i + j] = k.size(j);
+      const double gx = (x(0) - job.maps.origin_x) / job.maps.resolution, gy = (x(1) - job.maps.origin_y) / job.maps.resolution;
+      const int ix = static_cast<int>(gx), iy = static_cast<int>(gy);
+      z[i] = (ix >= 0 && ix < W && iy >= 0 && iy < H) ? elev.at<float>(iy, ix) : std::numeric_limits<float>::quiet_NaN();
+      hgt[i] = k.top;
+      out->confirmed += k.confirmed;
+    }
+    out->tracks = static_cast<double>(T);
+    auto nd = [](const void* d, size_t bytes, std::vector<int64_t> shape, const char* dt) {
+      static const uint8_t kEmpty = 0;
+      return dm::arr_nd(bytes ? d : &kEmpty, bytes, shape, dt);
+    };
+    body->push_back({"dyn_occupancy", dm::arr_nd(dyn_occ_.data(), dyn_occ_.size(), {H, W}, "|u1")});
+    body->push_back({"dyn_classes", dm::arr_str("person,bicycle,car,truck")});
+    body->push_back({"dyn_tracks", dm::arr_struct({{"id", nd(id.data(), 4 * T, {T}, "<i4")},
+                                                   {"cls", nd(cls.data(), T, {T}, "|i1")},
+                                                   {"confirmed", nd(conf.data(), T, {T}, "|u1")},
+                                                   {"state", nd(state.data(), 4 * 5 * T, {T, 5}, "<f4")},
+                                                   {"pos_sigma", nd(sig.data(), 4 * T, {T}, "<f4")},
+                                                   {"size", nd(size.data(), 4 * 3 * T, {T, 3}, "<f4")},
+                                                   {"z", nd(z.data(), 4 * T, {T}, "<f4")},
+                                                   {"height", nd(hgt.data(), 4 * T, {T}, "<f4")}})});
+    out->raster_ms = msSince(t0);
+    std::lock_guard<std::mutex> l(dyn_stat_mu_);
+    out->scan_ms = dyn_scans_ ? dyn_ms_ / dyn_scans_ : 0.0;
+    out->scan_max_ms = dyn_max_ms_;
+    out->scans = dyn_scans_;
+    out->dropped = dyn_dropped_;
+    dyn_ms_ = dyn_max_ms_ = 0.0;
+    dyn_scans_ = dyn_dropped_ = 0;
+  }
+
   void publish(Job* job) {
     const auto t0 = Clock::now();
     ExtractTiming fin;
@@ -1260,6 +1522,8 @@ class MappingDoraNode {
     const cv::Mat& sd = job->maps.elevation_std;
     if (!sd.empty() && sd.rows == h && sd.cols == w && sd.isContinuous())
       lm_body.push_back({"elevation_std", dm::arr_nd(sd.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")});
+    DynSidecar dyn_side;
+    if (dyn_) dynSidecar(*job, elev, &lm_body, &dyn_side);
     auto msg = dm::encode("local_map", lm_body);
     const double serialize_ms = msSince(t_ser);
 
@@ -1278,6 +1542,15 @@ class MappingDoraNode {
       meta->set_float("prior_filled", job->prior_counts[0]);
       meta->set_float("prior_fused", job->prior_counts[1]);
       meta->set_float("prior_contradicted", job->prior_counts[2]);
+    }
+    if (dyn_) {
+      meta->set_float("dyn_scan_ms", dyn_side.scan_ms);      // mean per scan since the last map (dyn thread)
+      meta->set_float("dyn_scan_max_ms", dyn_side.scan_max_ms);
+      meta->set_float("dyn_scans", dyn_side.scans);
+      meta->set_float("dyn_dropped", dyn_side.dropped);
+      meta->set_float("dyn_raster_ms", dyn_side.raster_ms);  // publish thread, part of serialize_ms
+      meta->set_float("dyn_tracks", dyn_side.tracks);
+      meta->set_float("dyn_confirmed", dyn_side.confirmed);
     }
     node_.send("local_map", msg, std::move(meta));
     if (!job->soft_channels.empty()) sendFeatureMap(*job, origin);
@@ -1472,6 +1745,26 @@ class MappingDoraNode {
   size_t n_published_{0};
   std::mutex warn_mu_;
   Clock::time_point last_warn_{};
+
+  // dynamic agents (dyn.enabled)
+  bool dyn_enabled_{false};
+  std::string dyn_frame_template_;
+  DynConfig dyn_cfg_;
+  int dyn_max_queue_{8};
+  std::unique_ptr<DynTracker> dyn_;  // dyn thread only
+  std::thread dyn_thread_;
+  std::mutex dyn_mu_;  // inbox
+  std::condition_variable dyn_cv_;
+  bool dyn_running_{true};
+  std::deque<std::shared_ptr<dm::Message>> dyn_scans_in_, dyn_masks_in_;
+  std::optional<DynGround> dyn_ground_in_;
+  std::mutex dyn_snap_mu_;
+  std::vector<DynTrack> dyn_snap_;  // tracks after the last processed scan
+  std::mutex dyn_stat_mu_;
+  double dyn_ms_{0}, dyn_max_ms_{0}, dyn_total_ms_{0}, dyn_total_max_ms_{0};
+  int64_t dyn_scans_{0}, dyn_dropped_{0}, dyn_total_scans_{0}, dyn_total_dropped_{0};
+  double dyn_ground_sent_{-1e18};  // publish thread
+  std::vector<uint8_t> dyn_occ_;   // publish thread
 };
 
 }  // namespace

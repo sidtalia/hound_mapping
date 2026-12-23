@@ -112,6 +112,11 @@ target_link_libraries(mask_map_check hound_mapping_core nvblox::nvblox_lib)
 set_target_properties(mask_map_check PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "87")
 target_compile_options(mask_map_check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 
+# Pre-run check: dynamic-agent CTRV tracker on synthetic tracks (self_test/dyn_tracker_check.cpp).
+add_executable(dyn_tracker_check self_test/dyn_tracker_check.cpp src/dyn_tracker.cpp)
+target_include_directories(dyn_tracker_check PRIVATE include)
+target_link_libraries(dyn_tracker_check nvblox::nvblox_lib)  # for its Eigen; the tracker itself is plain C++
+
 # Pre-run check: terrain hugger floor rule on a synthetic scene of occupancy bits (self_test/terrain_hugger_check.cu).
 add_executable(terrain_hugger_check self_test/terrain_hugger_check.cu)
 target_include_directories(terrain_hugger_check PRIVATE include)
@@ -138,6 +143,7 @@ if(HOUND_DORA_ROOT)
   list(GET HOUND_ARROW_LIB 0 HOUND_ARROW_LIB)
   add_executable(hound_mapping_dora
     dora/mapping_dora_node.cpp
+    src/dyn_tracker.cpp
     ${HOUND_DORA_BRIDGE}/dora-node-api.cc
   )
   target_include_directories(hound_mapping_dora PRIVATE
@@ -159,7 +165,7 @@ endif()
 
 install(TARGETS
   hound_mapping_core mapping_node smoke_rail_mapper layercake_to_mesh_node
-  layercake_to_bev soft_feature_check mask_map_check
+  layercake_to_bev soft_feature_check mask_map_check terrain_hugger_check dyn_tracker_check
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}
