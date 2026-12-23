@@ -44,6 +44,8 @@ def _per_label(v, classes, default):
 
 def build(cfg_path, only=None, log=print):
     cfg = yaml.safe_load(open(cfg_path))
+    from hound_prior import columns
+    columns.SPLIT_TOUCHING_LABELS = bool(cfg.get("split_touching_labels", False))
     grid = TileGrid(**cfg["grid"])
     classes = Classes(cfg.get("classes"))
     root = Path(cfg["root"])
@@ -117,7 +119,7 @@ def build(cfg_path, only=None, log=print):
         mb = sum((d / f"{k[0]}_{k[1]}.npz").stat().st_size for k in tiles) / 1e6
         log(f"  -> {len(tiles)} tiles, {mb:.1f} MB")
         summary[name] = {"tiles": len(tiles), "MB": round(mb, 2)}
-    ts = {k: cfg[k] for k in ("grid", "classes", "slice", "priority") if k in cfg}
+    ts = {k: cfg[k] for k in ("grid", "classes", "slice", "priority", "split_touching_labels") if k in cfg}
     sl = dict(cfg.get("slice", {}))
     if sl.get("mapper_params"):                           # resolve, so the tile set is self-contained
         from dataclasses import asdict

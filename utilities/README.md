@@ -20,6 +20,7 @@ pip install -e "hound_mapping[build,dxf]"    # or only the readers you need
 | `mesh` | trimesh | meshes (glTF / OBJ / PLY) |
 | `lidar` | laspy + lazrs | `fetch_3dep.py` |
 | `bag` | rosbags | bag extraction, alignment, structure and material tools |
+| `osm` | pyproj + pillow | `osm_raster.py` (OSM ways in the column store) |
 | `viz` | viser | `align3d_viser.py` |
 
 A reader whose extra is missing fails with the `pip install` line that fixes it.
@@ -28,9 +29,11 @@ A reader whose extra is missing fails with the `pip install` line that fixes it.
 
 ```
 hound_prior_build/   builder.py (tile sets from a config), geometry.py (rasterising),
+                     column_store.py (the store the mapper reads: height ranges per 5 cm cell + int8 concept palette),
+                     osm_raster.py (OSM ways -> canonical concepts, rules in configs/osm_concepts.yaml),
                      adapters/ ifc, dxf, mesh, hallpass, points (airborne lidar), terrain (heightfields, bag)
 tools/               command-line tools (below)
-configs/             tile set configs (tiles_*.yaml), traction_sidecar.yaml
+configs/             tile set configs (tiles_*.yaml), osm_concepts.yaml (OSM -> concept table), traction_sidecar.yaml
 self_test/           check_prior_tiles.py: synthetic IFC / DXF / mesh / HallPass / lidar inputs, 62 checks
 ```
 
@@ -56,6 +59,7 @@ HallPass data (UW internal drawings) stays within UW: never commit it, publish i
 | structures and materials | `structures.py`, `structure_features.py`, `structure_class.py`, `yoloe_colmax_world.py`, `material_map.py`, `project_structures.py` |
 | prior export | `export_prior.py` (one grid in a Jetson map frame) |
 | prior tiles | `prior_tiles.py` build / query / info / compare |
+| column store | `prior_store.py` (tile set + OSM -> store), `osm_semantics.py` (OSM floor classes vs live), `store_semantics.py` (store floor classes vs live) |
 | fusion prototypes | `prior_kf_proto.py` (Kalman elevation update), `prior_sem_proto.py` (grass / paved posterior), `kf_bootstrap.py` |
 
 The fusion prototypes are offline Python references for the on-robot fusion, which belongs in the mapper itself.
