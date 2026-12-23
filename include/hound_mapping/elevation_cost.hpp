@@ -39,11 +39,17 @@ struct ElevationCostConfig {
   int inpaint_radius = 3;
   /// Median on elev before slope/normals. OpenCV 32F allows 3 or 5; 0 = off.
   int elev_median_ksize = 5;
+  /// Floor rule of robot-centred extracts (extractBev): 0 top-most solid of the column, 1 terrain hugger from the
+  /// wheel contact (see TsdfColorToBevParams::floor_rule). Full-coverage extracts (extractBevGrid) always use 0.
+  int floor_rule = 0;
+  /// Wheel contact below the clearing frame (base_link) for the terrain hugger (m).
+  float base_to_contact_m = 0.f;
 };
 
 struct LocalMaps {
   cv::Mat elevation;   // world Z; unknowns filled if do_inpaint
   cv::Mat observed;    // 255 = TSDF-observed surface (pre-inpaint)
+  cv::Mat elevation_std;  // CV_32F floor-height 1-sigma (m), NaN = no floor (inpainted); empty without a prior store
   cv::Mat cost;        // [0,255] free-ness (255 free / 0 lethal; semantic OR slope)
   cv::Mat normals;     // HxWx3 unit normals (after inpaint)
   cv::Mat luminance;
@@ -84,6 +90,10 @@ class ElevationCostExtractor {
   /// Optional GPU prior: no live surface → elev+cost; live surface, no color → cost.
   void setPrior(const PriorBevGpu* prior) { prior_ = prior; }
   const PriorBevGpu* prior() const { return prior_; }
+
+  /// Optional prior column store (prior_columns_gpu.hpp), used by robot-centred extracts (extractBev).
+  void setPriorColumns(PriorColumnsGpu* pc) { prior_columns_ = pc; }
+  PriorColumnsGpu* priorColumns() const { return prior_columns_; }
 
   /// Optional no-go overlay. Applied in finishLocalMap after slope (AND).
   void setLethalOverlay(const LethalOverlayGpu* overlay) { overlay_ = overlay; }
@@ -126,7 +136,12 @@ class ElevationCostExtractor {
   std::shared_ptr<nvblox::CudaStream> cuda_stream_;
   TsdfColorToBevWorkspace bev_ws_;
   const PriorBevGpu* prior_{nullptr};
+  PriorColumnsGpu* prior_columns_{nullptr};
   const LethalOverlayGpu* overlay_{nullptr};
+  struct HugPose {
+    bool armed = false;
+    float x = 0.f, y = 0.f, contact_z = 0.f;
+  } hug_;  // set by extractBev, used once by the extractBevGrid it calls
 
   cv::Mat elevation_;
   cv::Mat observed_;

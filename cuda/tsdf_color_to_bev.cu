@@ -21,8 +21,18 @@
 #include <nvblox/map/blox.h>
 #include <nvblox/map/voxels.h>
 
+#include "hound_mapping/terrain_hugger.cuh"
+
 namespace hound_mapping {
 namespace {
+
+/// Terrain hugger arguments of finalize_from_bits_kernel (floor_rule 1); enabled = 0 keeps the top-most rule.
+struct HugArgs {
+  int enabled = 0;
+  int rx = 0, ry = 0;   // robot cell (may be outside the grid)
+  int start_iz = 0;     // wheel-contact bin
+  int h_bins = 0;       // robot_height_m in bins
+};
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
 constexpr int kVps = nvblox::TsdfBlock::kVoxelsPerSide;  // 8
@@ -89,6 +99,89 @@ __device__ inline bool samplePriorBev(
     *out_cost = clampf(prior_cost[pcell], 0.f, 255.f);
   }
   return true;
+}
+
+// ---- prior column store (prior_columns_gpu.hpp) ----
+
+/// Bin of an odom height: bin iz holds voxel centres in (z_max - (iz + 1) step, z_max - iz step].
+__device__ inline int priorBin(float z_max, float step, float z) {
+  return static_cast<int>(floorf((z_max - z) / step));
+}
+
+/// Second pass of the prior column store. Pass 0 of the finalize kernel runs the floor rule on live bits alone, so
+/// live floors never depend on the prior. Then cells with no live floor and no live occupied voxel take their
+/// occupied bits from the prior ranges, except in bins the live map saw free, and pass 1 of the finalize kernel
+/// runs the floor rule again for those cells only. That walk may cross live cells; it does not change them.
+__global__ void prior_columns_fill_kernel(
+    PriorColumnsDev pc, float origin_x, float origin_y, float resolution, int width, int height, float z_max,
+    float step, int nz, int n_words, uint32_t* occ_bits, const uint32_t* free_bits, const uint8_t* observed) {
+  const int ix = blockIdx.x * blockDim.x + threadIdx.x;
+  const int iy = blockIdx.y * blockDim.y + threadIdx.y;
+  if (ix >= width || iy >= height) return;
+  const int cell = iy * width + ix;
+  uint8_t from = 0;
+  uint32_t live = 0;
+  for (int w = 0; w < n_words; ++w) live |= occ_bits[cell * n_words + w];
+  // Only cells the live-only pass left without a floor and with no live surface in the window; bins the live map
+  // saw free stay free (live wins per bin).
+  if (live == 0u && observed[cell] == 0) {
+    const int p = priorColumnCell(pc, origin_x + (ix + 0.5f) * resolution, origin_y + (iy + 0.5f) * resolution);
+    if (p >= 0) {
+      uint32_t* col = occ_bits + cell * n_words;
+      for (uint32_t k = pc.start[p]; k < pc.start[p + 1]; ++k) {
+        const int a = max(0, priorBin(z_max, step, pc.z_hi[k] + pc.tz));
+        const int b = min(nz - 1, priorBin(z_max, step, pc.z_lo[k] + pc.tz));
+        for (int iz = a; iz <= b;) {               // set bits a..b, a word at a time
+          const int w = iz >> 5;
+          const int lo = iz & 31;
+          const int hi = min(31, lo + (b - iz));
+          const uint32_t m = (hi == 31 ? 0xFFFFFFFFu : ((1u << (hi + 1)) - 1u)) & ~((1u << lo) - 1u) &
+                             ~free_bits[cell * n_words + w];
+          col[w] |= m;
+          iz += hi - lo + 1;
+          if (m) from = 1;
+        }
+      }
+    }
+  }
+  pc.cell_from_prior[cell] = from;
+  if (from) atomicAdd(&pc.counters[0], 1u);
+}
+
+/// Prior range tops near z in cell p: the nearest top with >= clearance free above it inside [z_lo_w, z_hi_w].
+__device__ inline bool priorNearestFloor(const PriorColumnsDev& pc, int p, float z, float z_lo_w, float z_hi_w,
+                                         float clearance, float* zp, float* zstd) {
+  float best = 1e30f;
+  const uint32_t s = pc.start[p], e = pc.start[p + 1];
+  for (uint32_t k = s; k < e; ++k) {
+    const float hi = pc.z_hi[k] + pc.tz;
+    if (hi > z_hi_w || hi < z_lo_w) continue;
+    const float above = k > s ? pc.z_lo[k - 1] + pc.tz : 1e30f;   // ranges are top first
+    if (above - hi < clearance) continue;
+    const float d = fabsf(hi - z);
+    if (d < best) {
+      best = d;
+      *zp = hi;
+      *zstd = 0.01f * static_cast<float>(pc.z_std_cm[k]);
+    }
+  }
+  return best < 1e29f;
+}
+
+/// |dz| / res to the nearest range top of the 4 neighbours of p (a step or a slope of the prior surface).
+__device__ inline float priorGrad(const PriorColumnsDev& pc, int p, float zp) {
+  const int px = p % pc.width, py = p / pc.width;
+  float g = 0.f;
+  const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+  for (int i = 0; i < 4; ++i) {
+    const int qx = px + nb[i][0], qy = py + nb[i][1];
+    if (qx < 0 || qy < 0 || qx >= pc.width || qy >= pc.height) continue;
+    const int q = qy * pc.width + qx;
+    float d = 1e30f;
+    for (uint32_t k = pc.start[q]; k < pc.start[q + 1]; ++k) d = fminf(d, fabsf(pc.z_hi[k] + pc.tz - zp));
+    if (d < 1e29f) g = fmaxf(g, d / pc.res);
+  }
+  return g;
 }
 
 __device__ inline float colorLuminance(const nvblox::Color& c) {
@@ -215,6 +308,42 @@ __global__ void scatter_block_voxels_kernel(
   }
 }
 
+/// Surface height of occupied bin iz of column (ix, iy): the bin's z, refined between it and a free bin just above
+/// to where the TSDF crosses bev_occ_tsdf_max_m.
+__device__ inline float refineHitZ(
+    nvblox::Index3DDeviceHashMapType<nvblox::TsdfBlock> tsdf_hash, float block_size, float origin_x,
+    float origin_y, float resolution, int ix, int iy, int cell, int iz, float z_max, float step,
+    float tsdf_weight_min, float bev_occ_tsdf_max_m, int n_words, const uint32_t* free_bits) {
+  const float z_occ = z_max - static_cast<float>(iz) * step;
+  float z_hit = z_occ;
+  // Sub-voxel refine if free sample sits just above.
+  if (iz > 0 && test_bit(free_bits, n_words, cell, iz - 1)) {
+    const float z_free = z_max - static_cast<float>(iz - 1) * step;
+    const float x = origin_x + (static_cast<float>(ix) + 0.5f) * resolution;
+    const float y = origin_y + (static_cast<float>(iy) + 0.5f) * resolution;
+    nvblox::TsdfVoxel* tv_o = nullptr;
+    nvblox::TsdfVoxel* tv_f = nullptr;
+    if (nvblox::getVoxelAtPosition<nvblox::TsdfVoxel>(
+            tsdf_hash, nvblox::Vector3f(x, y, z_occ), block_size, &tv_o) &&
+        tv_o && tv_o->weight >= tsdf_weight_min &&
+        nvblox::getVoxelAtPosition<nvblox::TsdfVoxel>(
+            tsdf_hash, nvblox::Vector3f(x, y, z_free), block_size, &tv_f) &&
+        tv_f && tv_f->weight >= tsdf_weight_min) {
+      const float d_o = tv_o->distance;
+      const float d_f = tv_f->distance;
+      if (d_f > bev_occ_tsdf_max_m && d_o <= bev_occ_tsdf_max_m) {
+        const float delta = d_f - d_o;
+        const float frac =
+            (fabsf(delta) > 1e-12f)
+                ? clampf((bev_occ_tsdf_max_m - d_o) / delta, 0.f, 1.f)
+                : 0.f;
+        z_hit = z_occ + frac * (z_free - z_occ);
+      }
+    }
+  }
+  return z_hit;
+}
+
 __global__ void finalize_from_bits_kernel(
     nvblox::Index3DDeviceHashMapType<nvblox::TsdfBlock> tsdf_hash,
     float block_size, float origin_x, float origin_y, float resolution,
@@ -225,62 +354,52 @@ __global__ void finalize_from_bits_kernel(
     float* lum, float* cost, uint8_t* observed, const float* prior_elev,
     const float* prior_cost, const uint8_t* prior_obs, float prior_ox,
     float prior_oy, float prior_res, int prior_w, int prior_h, float prior_tx,
-    float prior_ty, float prior_tz, float prior_yaw, bool prior_enabled) {
+    float prior_ty, float prior_tz, float prior_yaw, bool prior_enabled, HugArgs hug, PriorColumnsDev pc,
+    int pass) {
   const int ix = blockIdx.x * blockDim.x + threadIdx.x;
   const int iy = blockIdx.y * blockDim.y + threadIdx.y;
   if (ix >= width || iy >= height) {
     return;
   }
   const int cell = iy * width + ix;
-  const float h_req = fmaxf(robot_height_m, 0.f);
-  float ceiling_z = kInf;
+  // pass 0: every cell, live bits only (+ Kalman with the prior); pass 1: only the cells prior_columns_fill_kernel filled
+  if (pass == 1 && !pc.cell_from_prior[cell]) {
+    return;
+  }
   float surface_z = unknown_elev_z;
   bool found = false;
   int floor_iz = -1;
 
-  for (int iz = 0; iz < nz; ++iz) {
-    if (!test_bit(occ_bits, n_words, cell, iz)) {
-      continue;
-    }
-    const float z_occ = z_max - static_cast<float>(iz) * step;
-    float z_hit = z_occ;
-    // Sub-voxel refine if free sample sits just above.
-    if (iz > 0 && test_bit(free_bits, n_words, cell, iz - 1)) {
-      const float z_free = z_max - static_cast<float>(iz - 1) * step;
-      const float x = origin_x + (static_cast<float>(ix) + 0.5f) * resolution;
-      const float y = origin_y + (static_cast<float>(iy) + 0.5f) * resolution;
-      nvblox::TsdfVoxel* tv_o = nullptr;
-      nvblox::TsdfVoxel* tv_f = nullptr;
-      float d_o = 0.f;
-      float d_f = 0.f;
-      if (nvblox::getVoxelAtPosition<nvblox::TsdfVoxel>(
-              tsdf_hash, nvblox::Vector3f(x, y, z_occ), block_size, &tv_o) &&
-          tv_o && tv_o->weight >= tsdf_weight_min &&
-          nvblox::getVoxelAtPosition<nvblox::TsdfVoxel>(
-              tsdf_hash, nvblox::Vector3f(x, y, z_free), block_size, &tv_f) &&
-          tv_f && tv_f->weight >= tsdf_weight_min) {
-        d_o = tv_o->distance;
-        d_f = tv_f->distance;
-        if (d_f > bev_occ_tsdf_max_m && d_o <= bev_occ_tsdf_max_m) {
-          const float delta = d_f - d_o;
-          const float frac =
-              (fabsf(delta) > 1e-12f)
-                  ? clampf((bev_occ_tsdf_max_m - d_o) / delta, 0.f, 1.f)
-                  : 0.f;
-          z_hit = z_occ + frac * (z_free - z_occ);
-        }
-      }
-    }
-
-    const float clearance =
-        isfinite(ceiling_z) ? (ceiling_z - z_hit) : kInf;
-    if (clearance >= h_req) {
-      surface_z = z_hit;
-      floor_iz = iz;
+  if (hug.enabled) {
+    // Terrain hugger (terrain_hugger.cuh): walk from the robot's wheel contact to this cell.
+    floor_iz = terrainHugFloor(occ_bits, n_words, width, height, nz, hug.rx, hug.ry, ix, iy, hug.start_iz,
+                               hug.h_bins);
+    if (floor_iz >= 0) {
+      surface_z = refineHitZ(tsdf_hash, block_size, origin_x, origin_y, resolution, ix, iy, cell, floor_iz, z_max,
+                             step, tsdf_weight_min, bev_occ_tsdf_max_m, n_words, free_bits);
       found = true;
-      break;
     }
-    ceiling_z = z_hit;
+  } else {
+    // Top-most rule: scanning down, the first occupied bin has clearance = inf, so it is always the floor
+    // (robot_height_m never takes effect).
+    const float h_req = fmaxf(robot_height_m, 0.f);
+    float ceiling_z = kInf;
+    for (int iz = 0; iz < nz; ++iz) {
+      if (!test_bit(occ_bits, n_words, cell, iz)) {
+        continue;
+      }
+      const float z_hit = refineHitZ(tsdf_hash, block_size, origin_x, origin_y, resolution, ix, iy, cell, iz, z_max,
+                                     step, tsdf_weight_min, bev_occ_tsdf_max_m, n_words, free_bits);
+      const float clearance =
+          isfinite(ceiling_z) ? (ceiling_z - z_hit) : kInf;
+      if (clearance >= h_req) {
+        surface_z = z_hit;
+        floor_iz = iz;
+        found = true;
+        break;
+      }
+      ceiling_z = z_hit;
+    }
   }
 
   float L = unobserved_luminance;
@@ -290,6 +409,53 @@ __global__ void finalize_from_bits_kernel(
   uint8_t out_obs = 0;
   const float x = origin_x + (static_cast<float>(ix) + 0.5f) * resolution;
   const float y = origin_y + (static_cast<float>(iy) + 0.5f) * resolution;
+
+  // Prior column store: a prior-filled cell takes the exact top of the range the floor bin belongs to; a live floor
+  // is fused with the nearest prior floor (Kalman, gated).
+  if (found && pc.enabled) {
+    const int p = priorColumnCell(pc, x, y);
+    if (pass == 1 && p >= 0) {
+      bool lethal = false;
+      float zs = 0.f;
+      for (uint32_t k = pc.start[p]; k < pc.start[p + 1]; ++k) {
+        const float hi = pc.z_hi[k] + pc.tz;
+        if (priorBin(z_max, step, hi) == floor_iz) {
+          surface_z = hi;
+          lethal = pc.pal_lethal[pc.pal[k]] != 0;
+          zs = 0.01f * static_cast<float>(pc.z_std_cm[k]);
+          break;
+        }
+      }
+      elev[cell] = surface_z;
+      if (pc.cell_sigma) {   // prior floor: the range's std + transform error, as in the pass-0 Kalman update
+        const float g = priorGrad(pc, p, surface_z);
+        pc.cell_sigma[cell] = sqrtf(zs * zs + pc.sigma_tz * pc.sigma_tz + (g * pc.sigma_xy) * (g * pc.sigma_xy));
+      }
+      lum[cell] = unobserved_luminance;
+      if (cost) cost[cell] = lethal ? 0.f : 255.f;
+      if (observed) observed[cell] = kObservedPrior;
+      return;
+    }
+    if (pass == 0 && pc.cell_sigma) pc.cell_sigma[cell] = pc.live_sigma;   // live floor (replaced below if fused)
+    if (pass == 0 && p >= 0) {
+      float zp = 0.f, zs = 0.f;
+      const float z_lo_w = z_max - static_cast<float>(nz) * step;
+      if (priorNearestFloor(pc, p, surface_z, z_lo_w, z_max, robot_height_m, &zp, &zs)) {
+        const float g = priorGrad(pc, p, zp);
+        const float sp2 = zs * zs + pc.sigma_tz * pc.sigma_tz + (g * pc.sigma_xy) * (g * pc.sigma_xy);
+        const float sl2 = pc.live_sigma * pc.live_sigma;
+        const float S = sp2 + sl2;
+        const float innov = surface_z - zp;
+        if (innov * innov <= pc.gate_k * pc.gate_k * S) {
+          surface_z = (surface_z * sp2 + zp * sl2) / S;
+          if (pc.cell_sigma) pc.cell_sigma[cell] = sqrtf(sp2 * sl2 / S);
+          atomicAdd(&pc.counters[1], 1u);
+        } else {
+          atomicAdd(&pc.counters[2], 1u);
+        }
+      }
+    }
+  }
   const bool can_prior =
       prior_enabled && prior_elev && prior_cost && prior_obs && prior_w > 0 &&
       prior_h > 0 && prior_res > 0.f;
@@ -622,9 +788,28 @@ void tsdf_color_to_bev(
   const bool prior_ok =
       prior && prior->enabled && prior->elev_d && prior->cost_d &&
       prior->obs_d && prior->width > 0 && prior->height > 0;
+  PriorColumnsDev pcd;   // enabled = 0 unless a store is loaded
+  PriorColumnsGpu* pcol = params.prior_columns;
+  if (pcol && pcol->enabled()) {
+    pcol->ensureCells(n);
+    pcd = pcol->dev();
+    checkCuda(cudaMemsetAsync(pcd.counters, 0, 3 * sizeof(uint32_t), cuda_stream), "memset prior counters");
+    checkCuda(cudaMemsetAsync(pcd.cell_from_prior, 0, static_cast<size_t>(n), cuda_stream), "memset prior cells");
+    checkCuda(cudaMemsetAsync(pcd.cell_sigma, 0xff, static_cast<size_t>(n) * sizeof(float), cuda_stream),
+              "memset prior sigma (all bytes 0xff = NaN)");
+  }
+  HugArgs hug;
+  if (params.floor_rule == 1) {
+    hug.enabled = 1;
+    hug.rx = static_cast<int>(std::floor((params.robot_x - params.origin_x) / params.resolution));
+    hug.ry = static_cast<int>(std::floor((params.robot_y - params.origin_y) / params.resolution));
+    hug.start_iz = static_cast<int>(std::lround((params.z_max - params.contact_z) / step));
+    hug.h_bins = std::max(1, static_cast<int>(std::lround(params.robot_height_m / step)));
+  }
   dim3 t2(16, 16);
   dim3 b2(
       (params.width + t2.x - 1) / t2.x, (params.height + t2.y - 1) / t2.y);
+  auto finalize = [&](int pass) {
   finalize_from_bits_kernel<<<b2, t2, 0, cuda_stream>>>(
       tsdf_hash, block_size, params.origin_x, params.origin_y,
       params.resolution, params.width, params.height, params.z_max, step, nz,
@@ -644,8 +829,25 @@ void tsdf_color_to_bev(
       prior_ok ? prior->ty : 0.f,
       prior_ok ? prior->tz : 0.f,
       prior_ok ? prior->yaw : 0.f,
-      prior_ok);
+      prior_ok, hug, pcd, pass);
   checkCuda(cudaGetLastError(), "finalize_from_bits_kernel");
+  };
+  finalize(0);   // live bits only
+  if (pcd.enabled) {   // prior columns: fill the cells live left without a floor, run the floor rule on those
+    prior_columns_fill_kernel<<<b2, t2, 0, cuda_stream>>>(
+        pcd, params.origin_x, params.origin_y, params.resolution, params.width, params.height, params.z_max, step,
+        nz, n_words, workspace->occ_bits_d, workspace->free_bits_d, workspace->obs_d);
+    checkCuda(cudaGetLastError(), "prior_columns_fill_kernel");
+    finalize(1);
+  }
+  if (pcd.enabled) {
+    checkCuda(cudaMemcpyAsync(pcol->last, pcd.counters, 3 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cuda_stream),
+              "D2H prior counters");
+    pcol->last_sigma.resize(static_cast<size_t>(n));
+    checkCuda(cudaMemcpyAsync(pcol->last_sigma.data(), pcd.cell_sigma, static_cast<size_t>(n) * sizeof(float),
+                              cudaMemcpyDeviceToHost, cuda_stream),
+              "D2H prior sigma");
+  }
 
   const size_t nbytes_u = static_cast<size_t>(n) * sizeof(uint8_t);
   checkCuda(

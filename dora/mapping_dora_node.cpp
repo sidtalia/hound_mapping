@@ -13,13 +13,24 @@
 //   save_layer_cake   any message: save the TSDF/color LayerCake to layer_cake_path
 //   soft_maps         YOLOE soft_maps {"channels": [str], "prompt_version", "cameras": [{"name", "stamp" (s),
 //                     "maps": f16[C,H,W] 0..1, "K": f64[3,3] of the H x W grid}]}   (use_soft_maps: true)
+//   mask_bits         YOLOE mask_bits {"channels": [str] (<= 64), "prompt_version", "cameras": [{"name", "stamp" (s),
+//                     "bits": u8[H,W] (uint64, bit c = channels[c]), "K": f64[3,3] of the H x W grid}]}
+//                     (use_mask_maps: true)
 // Outputs:
 //   local_map         {"stamp_ns", "frame_id", "resolution", "width", "height", "origin": f64[3],
 //                      "elevation": f32[H,W], "costmap": f32[H,W], "observed": u1[H,W]}   + timings in the metadata
 //                     observed: 255 where the floor came from the TSDF (or from the prior with prior_fill_enabled),
-//                     before inpaint; 0 = filled by inpaint
+//                     before inpaint; 0 = filled by inpaint; 200 = floor from the prior column store
+//                     elevation_std: f32[H,W], only with prior_columns_path: floor-height 1-sigma (m). Live floor:
+//                     prior_live_sigma_m, or the Kalman posterior where fused with the prior; prior floor: the
+//                     prior sigma (range std, transform, slope); NaN where inpainted.
 //   feature_map       same grid and stamp as local_map, when soft maps were integrated: {"channels": [str],
 //                      "floor": f16[C,H,W], "column_max": f16[C,H,W], "weight": f16[H,W]} (see SoftFeatureMap::toBev)
+//   mask_map          same grid and stamp as local_map, when mask bits were integrated: {"channels": [str],
+//                      "floor_bits": u8[H,W], "column_bits": u8[H,W] (uint64, bit c = channels[c]), "weight": f4[H,W],
+//                      optional "floor_logodds": i1[C,H,W] (mask_publish_logodds)} (see MaskMap::toBev).
+//                      With mask_readout_file: "outputs": [str] ("<name>@<region>") and "word": u8[H,W] (uint64,
+//                      bit k = outputs[k]) in place of floor_bits / column_bits (see MaskReadout, MaskMap::toBevWord)
 //
 // Config: YAML file from $HOUND_MAPPING_CONFIG (or argv[1]); flat or nested keys, same names as the ROS node's
 // parameters ("ros2 param dump" output works as is). Not ported yet: color and people-mask integration, debug
@@ -55,6 +66,7 @@
 #include "hound_mapping/mapper_core.hpp"
 #include "hound_mapping/odom_pose_buffer.hpp"
 #include "hound_mapping/soft_feature_map.hpp"
+#include "hound_mapping/mask_map.hpp"
 
 using namespace hound_mapping;
 namespace dm = hound_mapping::dora_msg;
@@ -240,11 +252,26 @@ class MappingDoraNode {
     ec.inpaint_resolution_m = P.f("inpaint_resolution_m", 0.25f);
     ec.inpaint_radius = P.i("inpaint_radius", 3);
     ec.elev_median_ksize = P.i("elev_median_ksize", 5);
+    {
+      const std::string fr = P.s("floor_rule", "hugger");  // top | hugger (terrain_hugger.cuh)
+      if (fr != "top" && fr != "hugger") throw std::runtime_error("floor_rule: unknown '" + fr + "' (top | hugger)");
+      ec.floor_rule = fr == "hugger" ? 1 : 0;
+      // Lowest point of the robot (wheel contact) below map_clearing_frame_id (base_link on the big hound):
+      // 0.42 m (Sid, 2026-12-22; same as hound_mujoco dbxle_2_0.xml) until it comes from the full robot model.
+      ec.base_to_contact_m = P.f("base_to_contact_m", 0.42f);
+      base_to_contact_m_ = ec.base_to_contact_m;
+      log_contact_ = P.b("log_contact_check", false);  // every 10 s: the floor around the robot vs the clearing frame
+      std::cerr << "[hound_mapping_dora] floor rule " << fr
+                << (ec.floor_rule ? " (wheel contact " + std::to_string(ec.base_to_contact_m) + " m below the clearing frame)"
+                                  : std::string())
+                << "\n";
+    }
     extractor_ = std::make_unique<ElevationCostExtractor>(ec);
     // Separate CUDA workspace for the finish step so it never races the BEV scatter.
     finish_extractor_ = std::make_unique<ElevationCostExtractor>(ec);
     prior_bev_ = std::make_unique<PriorBevGpu>();
     maybeLoadPriorBev(ec);
+    maybeLoadPriorColumns(P);
     lethal_overlay_ = std::make_unique<LethalOverlayGpu>();
     loadLethalMask();
 
@@ -260,6 +287,26 @@ class MappingDoraNode {
       soft_z_min_rel_ = ec.elev_z_min_rel;
       soft_z_max_rel_ = ec.elev_z_max_rel;
       soft_weight_min_ = ec.color_weight_min;
+    }
+    if (use_mask_maps_) {
+      mask_ = std::make_unique<MaskMap>(voxel_size_);
+      MaskUpdateParams u;  // OctoMap defaults; distance weight as the lidar (linear_with_max)
+      u.prob_hit = P.f("mask_prob_hit", u.prob_hit);
+      u.prob_miss = P.f("mask_prob_miss", u.prob_miss);
+      u.prob_min = P.f("mask_prob_min", u.prob_min);
+      u.prob_max = P.f("mask_prob_max", u.prob_max);
+      u.prob_threshold = P.f("mask_prob_threshold", u.prob_threshold);
+      bool ok = true;
+      const std::string wm = P.s("mask_weighting_mode", "linear_with_max");
+      u.weighting = parseWeightingMode(wm, &ok);
+      if (!ok) throw std::runtime_error("mask_weighting_mode: unknown '" + wm + "'");
+      mask_->setUpdate(u);  // throws on bad probabilities
+      mask_z_min_rel_ = ec.elev_z_min_rel;
+      mask_z_max_rel_ = ec.elev_z_max_rel;
+      mask_weight_min_ = P.f("mask_weight_min", 1e-3f);
+      std::cerr << "[hound_mapping_dora] mask layer: hit " << u.prob_hit << " miss " << u.prob_miss << " clamp ["
+                << u.prob_min << ", " << u.prob_max << "] threshold " << u.prob_threshold << " weighting " << wm
+                << "\n";
     }
     odom_.set_horizon_s(P.num("pose_buffer_s", 1.0));
 
@@ -335,9 +382,17 @@ class MappingDoraNode {
     int64_t stamp_ns{0};
     float clearing_z{0.f};
     double integrate_ms{0}, bev_ms{0}, loop1_ms{0}, soft_bev_ms{0}, soft_integrate_ms{0};
+    uint32_t prior_counts[3]{0, 0, 0};  // prior columns: filled, fused, contradicted cells
     // feature_map (soft layer on the BEV grid), empty when no soft maps were integrated
     std::vector<std::string> soft_channels;
     std::vector<uint16_t> soft_floor, soft_colmax, soft_weight;
+    // mask_map (mask layer on the BEV grid), empty when no mask bits were integrated
+    double mask_integrate_ms{0}, mask_bev_ms{0};
+    std::vector<std::string> mask_channels;
+    std::vector<uint64_t> mask_floor, mask_column, mask_word;  // word: with mask_readout_file (then no floor/column)
+    std::vector<std::string> mask_outputs;
+    std::vector<float> mask_weight;
+    std::vector<int8_t> mask_logodds;  // [C*H*W], only with mask_publish_logodds
   };
 
   // ---- params
@@ -432,6 +487,13 @@ class MappingDoraNode {
     // nvblox needs grid rows and cols divisible by this (YOLOE grid 160 x 90). 1 = the color path's ray density
     // (640 x 360 with factor 4).
     soft_ray_sub_ = P_.i("soft_sphere_tracing_ray_subsampling_factor", 1);
+    use_mask_maps_ = P_.b("use_mask_maps", false);
+    mask_frame_template_ = P_.s("mask_frame_template", soft_frame_template_);
+    mask_ray_sub_ = P_.i("mask_sphere_tracing_ray_subsampling_factor", 1);
+    mask_publish_logodds_ = P_.b("mask_publish_logodds", false);
+    mask_readout_file_ = P_.s("mask_readout_file", "");
+    mask_readout_.above_margin_m = P_.f("mask_above_margin_m", 0.25f);  // > TSDF truncation band (painted by the layer)
+    if (!mask_readout_file_.empty()) loadMaskReadout(mask_readout_file_);
     if (P_.b("use_color", false) || P_.b("use_people_mask", false))
       std::cerr << "[hound_mapping_dora] WARN color / people-mask integration is not supported yet; depth + lidar only\n";
   }
@@ -468,6 +530,11 @@ class MappingDoraNode {
       if (!soft_) return;
       std::lock_guard<std::mutex> lock(inbox_mu_);
       pending_soft_ = std::make_shared<dm::Message>(std::move(msg));
+      requestDrain();
+    } else if (id == "mask_bits") {
+      if (!mask_) return;
+      std::lock_guard<std::mutex> lock(inbox_mu_);
+      pending_mask_ = std::make_shared<dm::Message>(std::move(msg));
       requestDrain();
     } else if (id == "map_clear") {
       std::lock_guard<std::mutex> lock(wake_mu_);
@@ -605,19 +672,22 @@ class MappingDoraNode {
     if (do_clear) {
       mapper_->clear();
       if (soft_) soft_->clear();
+      if (mask_) mask_->clear();
       std::lock_guard<std::mutex> lock(pub_mu_);
       pending_job_.reset();
       std::cerr << "[hound_mapping_dora] map_clear: TSDF emptied\n";
     }
 
     const auto t_all = Clock::now();
-    std::shared_ptr<dm::Message> lidar_msg, soft_msg;
+    std::shared_ptr<dm::Message> lidar_msg, soft_msg, mask_msg;
     std::vector<std::pair<std::shared_ptr<CamSlot>, std::shared_ptr<dm::Message>>> depth_msgs;
     {
       std::lock_guard<std::mutex> lock(inbox_mu_);
       lidar_msg = pending_lidar_;
       soft_msg = std::move(pending_soft_);
       pending_soft_.reset();
+      mask_msg = std::move(pending_mask_);
+      pending_mask_.reset();
       for (auto& slot : slot_order_) {
         depth_msgs.push_back({slot, slot->pending});
         slot->pending.reset();
@@ -698,6 +768,13 @@ class MappingDoraNode {
       soft_integrate_ms = msSince(t0);
       integrate_ms += soft_integrate_ms;
     }
+    double mask_integrate_ms = 0.0;
+    if (mask_msg) {
+      const auto t0 = Clock::now();
+      integrateMaskBits(*mask_msg, &stamp_for_map);
+      mask_integrate_ms = msSince(t0);
+      integrate_ms += mask_integrate_ms;
+    }
 
     int64_t stamp_ns = stamp_for_map;
     if (stamp_ns == 0) {
@@ -713,6 +790,7 @@ class MappingDoraNode {
     if (rateOk(&last_clear_ns_, clear_rate_hz_, stamp_ns)) {
       mapper_->clearOutsideRadius(T_L_clear.translation());
       if (soft_) soft_->clearOutsideRadius(T_L_clear.translation(), map_clearing_radius_m_);
+      if (mask_) mask_->clearOutsideRadius(T_L_clear.translation(), map_clearing_radius_m_);
     }
 
     ExtractTiming bev_timing;
@@ -721,9 +799,28 @@ class MappingDoraNode {
                                       T_L_clear.translation(), T_L_clear.translation().z(), &bev_timing);
     job.stamp_ns = stamp_ns;
     job.clearing_z = T_L_clear.translation().z();
+    if (log_contact_ && job.maps.width > 0 && rateOk(&last_contact_log_ns_, 0.1, stamp_ns)) {
+      // Diagnostic for base_to_contact_m: median floor 0.4-1.0 m around the robot, relative to the clearing frame.
+      std::vector<float> zs;
+      const int cx = job.maps.width / 2, cy = job.maps.height / 2;
+      const int r0 = static_cast<int>(0.4f / job.maps.resolution), r1 = static_cast<int>(1.0f / job.maps.resolution);
+      for (int y = std::max(0, cy - r1); y < std::min(job.maps.height, cy + r1); ++y)
+        for (int x = std::max(0, cx - r1); x < std::min(job.maps.width, cx + r1); ++x) {
+          const int d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+          if (d2 < r0 * r0 || d2 > r1 * r1 || job.maps.observed.at<uint8_t>(y, x) == 0) continue;
+          zs.push_back(job.maps.elevation.at<float>(y, x));
+        }
+      if (zs.size() > 50) {
+        std::nth_element(zs.begin(), zs.begin() + zs.size() / 2, zs.end());
+        std::cerr << "[hound_mapping_dora] contact check: median floor 0.4-1.0 m around the robot is "
+                  << (job.clearing_z - zs[zs.size() / 2]) << " m below the clearing frame (" << zs.size()
+                  << " cells; base_to_contact_m " << base_to_contact_m_ << ")\n";
+      }
+    }
     job.integrate_ms = integrate_ms;
     job.soft_integrate_ms = soft_integrate_ms;
     job.bev_ms = bev_timing.bev_ms;
+    if (prior_columns_) std::copy(prior_columns_->last, prior_columns_->last + 3, job.prior_counts);
     if (soft_ && !soft_channels_.empty() && job.maps.width > 0) {
       const auto t_s = Clock::now();
       SoftBevParams sp;
@@ -743,6 +840,38 @@ class MappingDoraNode {
                    job.soft_floor.data(), job.soft_colmax.data(), job.soft_weight.data());
       job.soft_channels = soft_channels_;
       job.soft_bev_ms = msSince(t_s);
+    }
+    job.mask_integrate_ms = mask_integrate_ms;
+    if (mask_ && !mask_channels_.empty() && job.maps.width > 0) {
+      const auto t_m = Clock::now();
+      MaskBevParams mp;
+      mp.origin_x = job.maps.origin_x;
+      mp.origin_y = job.maps.origin_y;
+      mp.resolution = job.maps.resolution;
+      mp.width = job.maps.width;
+      mp.height = job.maps.height;
+      mp.z_min = job.clearing_z + mask_z_min_rel_;  // same Z window as extractBev
+      mp.z_max = job.clearing_z + mask_z_max_rel_;
+      mp.weight_min = mask_weight_min_;
+      const size_t n = static_cast<size_t>(mp.width) * mp.height;
+      const int c = static_cast<int>(mask_channels_.size());
+      job.mask_weight.resize(n);
+      if (!readout_names_.empty()) {
+        job.mask_word.resize(n);
+        mask_->toBevWord(mp, c, mask_readout_, reinterpret_cast<const float*>(job.maps.elevation.data),
+                         job.maps.observed.data, job.mask_word.data(), job.mask_weight.data(),
+                         prior_columns_ && prior_bits_ ? prior_columns_.get() : nullptr);
+        job.mask_outputs = readout_names_;
+      } else {
+        job.mask_floor.resize(n);
+        job.mask_column.resize(n);
+        if (mask_publish_logodds_) job.mask_logodds.resize(n * c);
+        mask_->toBev(mp, c, reinterpret_cast<const float*>(job.maps.elevation.data), job.maps.observed.data,
+                     job.mask_floor.data(), job.mask_column.data(), job.mask_weight.data(),
+                     mask_publish_logodds_ ? job.mask_logodds.data() : nullptr);
+      }
+      job.mask_channels = mask_channels_;
+      job.mask_bev_ms = msSince(t_m);
     }
     job.loop1_ms = msSince(t_all);
     {
@@ -805,6 +934,59 @@ class MappingDoraNode {
         s.sphere_tracing_ray_subsampling_factor = soft_ray_sub_;
         soft_->applySettings(s);
         soft_->integrate(img, T_L_C, cam, mapper_->mapper().tsdf_layer());
+        last = ns;
+        if (*stamp_for_map == 0) *stamp_for_map = ns;
+        break;
+      }
+    }
+  }
+
+  /// One mask_bits message: each camera of camera_names (in that order) updates the mask layer once per stamp.
+  void integrateMaskBits(const dm::Message& m, int64_t* stamp_for_map) {
+    std::vector<std::string> names;
+    auto chans = m.body["channels"];
+    for (size_t i = 0; i < chans.list_size(); ++i) names.push_back(chans.at(i).str());
+    if (names.size() > static_cast<size_t>(kMaskChannels)) {
+      warnThrottled("mask_bits has " + std::to_string(names.size()) + " channels; using the first " +
+                    std::to_string(kMaskChannels));
+      names.resize(kMaskChannels);
+    }
+    const int64_t version = m.body["prompt_version"].i64();
+    if (version != mask_prompt_version_ || names != mask_channels_) {
+      // Bits mean other prompts now: old log-odds would be read as the new ones.
+      if (!mask_channels_.empty()) std::cerr << "[hound_mapping_dora] mask_bits prompts changed: mask layer cleared\n";
+      mask_->clear();
+      mask_prompt_version_ = version;
+      mask_channels_ = names;
+      resolveMaskReadout();
+    }
+    auto cams = m.body["cameras"];
+    for (const auto& slot : slot_order_) {
+      for (size_t i = 0; i < cams.list_size(); ++i) {
+        auto c = cams.at(i);
+        if (c["name"].str() != slot->name) continue;
+        if (!c.has("K")) {
+          warnThrottled("mask_bits camera " + slot->name + " has no K");
+          break;
+        }
+        const int64_t ns = std::llround(c["stamp"].f64() * 1e9);
+        int64_t& last = mask_last_ns_[slot->name];
+        if (ns == last) break;
+        std::string frame = mask_frame_template_;
+        if (const auto at = frame.find("{name}"); at != std::string::npos) frame.replace(at, 6, slot->name);
+        nvblox::Transform T_L_C;
+        if (!lookupTf(frame, ns, &T_L_C)) break;
+        const dm::Nd bits = c["bits"].nd();
+        if (bits.shape.size() != 2 || bits.dtype != "<u8") throw dm::Error("mask_bits bits must be <u8 [H,W], got " + bits.dtype);
+        const int H = static_cast<int>(bits.shape[0]), W = static_cast<int>(bits.shape[1]);
+        const double* k = c["K"].nd().as<double>();
+        const nvblox::Camera cam(static_cast<float>(k[0]), static_cast<float>(k[4]), static_cast<float>(k[2]),
+                                 static_cast<float>(k[5]), W, H);
+        IntegratorSettings s = slot->integ;  // the camera's color settings, as the soft layer
+        s.sphere_tracing_ray_subsampling_factor = mask_ray_sub_;
+        mask_->applySettings(s);
+        mask_->integrate(bits.as<uint64_t>(), H, W, static_cast<int>(names.size()), T_L_C, cam,
+                         mapper_->mapper().tsdf_layer());
         last = ns;
         if (*stamp_for_map == 0) *stamp_for_map = ns;
         break;
@@ -876,6 +1058,36 @@ class MappingDoraNode {
     } catch (const std::exception& ex) {
       std::cerr << "[hound_mapping_dora] ERROR map<-odom sidecar failed: " << ex.what() << "\n";
     }
+  }
+
+  // ---- prior column store (prior_columns_gpu.hpp; option 3, Sid 2026-12-22)
+  //   prior_columns_path: store dir ('' = off). prior_columns_xyz_yaw: T_odom_prior [tx, ty, tz, yaw]
+  //   (p_odom = R(yaw) p_prior + t; prior frame x = E - E0, y = N - N0, z absolute).
+  //   prior_sigma_xy_m / prior_sigma_z_m: transform error; prior_live_sigma_m: live floor height std;
+  //   prior_gate_k: Kalman gate in sigmas.
+  void maybeLoadPriorColumns(const Params& P) {
+    const std::string dir = P.s("prior_columns_path", "");
+    if (dir.empty()) return;
+    prior_columns_ = std::make_unique<PriorColumnsGpu>();
+    std::string msg;
+    const auto t0 = Clock::now();
+    if (!prior_columns_->load(dir, &msg)) {
+      std::cerr << "[hound_mapping_dora] ERROR prior columns: " << msg << "; continuing without prior\n";
+      prior_columns_.reset();
+      return;
+    }
+    std::vector<double> t{0.0, 0.0, 0.0, 0.0};
+    if (const auto v = P.list("prior_columns_xyz_yaw"); v.size() >= 4)
+      for (int i = 0; i < 4; ++i) t[i] = std::stod(v[i]);
+    prior_columns_->setTransform(static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2]),
+                                 static_cast<float>(t[3]));
+    prior_columns_->setSigmas(P.f("prior_sigma_xy_m", 0.3f), P.f("prior_sigma_z_m", 0.1f),
+                              P.f("prior_live_sigma_m", 0.05f), P.f("prior_gate_k", 3.f));
+    prior_columns_->setSemanticZTol(P.f("prior_semantic_z_tol_m", 0.3f));
+    prior_bits_ = P.b("prior_bits", true);   // prior log-odds in the mask readout (needs mask_readout_file)
+    extractor_->setPriorColumns(prior_columns_.get());
+    std::cerr << "[hound_mapping_dora] " << msg << ", loaded in " << msSince(t0) << " ms; T_odom_prior [" << t[0]
+              << ", " << t[1] << ", " << t[2] << ", " << t[3] << "]\n";
   }
 
   // ---- prior BEV (port of mapping_node.cpp maybeLoadPriorBev)
@@ -1033,9 +1245,8 @@ class MappingDoraNode {
     const cv::Mat obs = job->maps.observed.isContinuous() ? job->maps.observed : job->maps.observed.clone();
     const int64_t h = job->maps.height, w = job->maps.width;
     const double origin[3] = {job->maps.origin_x, job->maps.origin_y, job->clearing_z};
-    auto msg = dm::encode(
-        "local_map",
-        {{"stamp", dm::arr_f64(static_cast<double>(job->stamp_ns) * 1e-9)},
+    std::vector<dm::Field> lm_body = {
+         {"stamp", dm::arr_f64(static_cast<double>(job->stamp_ns) * 1e-9)},
          {"stamp_ns", dm::arr_i64(job->stamp_ns)},
          {"frame_id", dm::arr_str(global_frame_)},
          {"resolution", dm::arr_f64(job->maps.resolution)},
@@ -1044,12 +1255,18 @@ class MappingDoraNode {
          {"origin", dm::arr_nd(origin, sizeof(origin), {3}, "<f8")},
          {"elevation", dm::arr_nd(elev.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")},
          {"costmap", dm::arr_nd(cost.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")},
-         {"observed", dm::arr_nd(obs.data, static_cast<size_t>(h * w), {h, w}, "|u1")}});
+         {"observed", dm::arr_nd(obs.data, static_cast<size_t>(h * w), {h, w}, "|u1")}};
+    // floor-height 1-sigma (m), NaN where no floor; only with a prior column store (pre-inpaint, like observed)
+    const cv::Mat& sd = job->maps.elevation_std;
+    if (!sd.empty() && sd.rows == h && sd.cols == w && sd.isContinuous())
+      lm_body.push_back({"elevation_std", dm::arr_nd(sd.data, static_cast<size_t>(h * w) * sizeof(float), {h, w}, "<f4")});
+    auto msg = dm::encode("local_map", lm_body);
     const double serialize_ms = msSince(t_ser);
 
     auto meta = new_metadata();
     meta->set_float("integrate_ms", job->integrate_ms);
     if (soft_) meta->set_float("soft_integrate_ms", job->soft_integrate_ms);  // part of integrate_ms
+    if (mask_) meta->set_float("mask_integrate_ms", job->mask_integrate_ms);  // part of integrate_ms
     meta->set_float("bev_ms", job->bev_ms);
     meta->set_float("inpaint_ms", fin.inpaint_ms);
     meta->set_float("slope_ms", fin.slope_ms);
@@ -1057,8 +1274,14 @@ class MappingDoraNode {
     meta->set_float("loop1_ms", job->loop1_ms);
     meta->set_float("loop2_ms", finish_ms);
     meta->set_float("serialize_ms", serialize_ms);
+    if (prior_columns_) {
+      meta->set_float("prior_filled", job->prior_counts[0]);
+      meta->set_float("prior_fused", job->prior_counts[1]);
+      meta->set_float("prior_contradicted", job->prior_counts[2]);
+    }
     node_.send("local_map", msg, std::move(meta));
     if (!job->soft_channels.empty()) sendFeatureMap(*job, origin);
+    if (!job->mask_channels.empty()) sendMaskMap(*job, origin);
     if (++n_published_ % 50 == 1) std::cerr << "[hound_mapping_dora] local_map #" << n_published_ << " " << w << "x" << h << "\n";
   }
 
@@ -1086,11 +1309,99 @@ class MappingDoraNode {
     node_.send("feature_map", msg, std::move(meta));
   }
 
+  /// Readout sidecar: one output bit per line, "name<TAB>source prompt<TAB>floor|column|above" ('#' comments),
+  /// at most 64 lines. Output bit k = line k.
+  void loadMaskReadout(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("mask_readout_file not found: " + path);
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      std::vector<std::string> col;
+      size_t a = 0;
+      for (size_t b; (b = line.find('\t', a)) != std::string::npos; a = b + 1) col.push_back(line.substr(a, b - a));
+      col.push_back(line.substr(a));
+      if (col.size() != 3) throw std::runtime_error("mask_readout_file: need 3 tab-separated columns: " + line);
+      const std::string& r = col[2];
+      MaskRegion reg;
+      if (r == "floor") reg = MaskRegion::kFloor;
+      else if (r == "column") reg = MaskRegion::kColumn;
+      else if (r == "above") reg = MaskRegion::kAbove;
+      else throw std::runtime_error("mask_readout_file: unknown region '" + r + "'");
+      readout_names_.push_back(col[0] + "@" + r);
+      readout_sources_.push_back(col[1]);
+      readout_regions_.push_back(reg);
+    }
+    if (readout_names_.empty() || readout_names_.size() > static_cast<size_t>(kMaskChannels))
+      throw std::runtime_error("mask_readout_file: need 1..64 output bits, got " + std::to_string(readout_names_.size()));
+    mask_readout_.n = static_cast<int>(readout_names_.size());
+    for (int k = 0; k < mask_readout_.n; ++k) {
+      mask_readout_.src[k] = -1;
+      mask_readout_.region[k] = static_cast<uint8_t>(readout_regions_[k]);
+    }
+    std::cerr << "[hound_mapping_dora] mask readout: " << mask_readout_.n << " output bits from " << path << "\n";
+  }
+
+  /// Source prompt -> channel of the active prompt list; a prompt that is not active gives a 0 bit (warned).
+  void resolveMaskReadout() {
+    if (prior_columns_ && prior_bits_) {   // prior semantic bits follow the active prompt list
+      std::string unmatched;
+      const int m = prior_columns_->setChannels(mask_channels_, &unmatched);
+      std::cerr << "[hound_mapping_dora] prior bits: " << m << " of " << mask_channels_.size()
+                << " prompts have a prior concept" << (unmatched.empty() ? "" : "; none for:" + unmatched) << "\n";
+    }
+    if (readout_names_.empty()) return;
+    std::string missing;
+    for (int k = 0; k < mask_readout_.n; ++k) {
+      const auto it = std::find(mask_channels_.begin(), mask_channels_.end(), readout_sources_[k]);
+      mask_readout_.src[k] = it == mask_channels_.end() ? int8_t(-1) : static_cast<int8_t>(it - mask_channels_.begin());
+      if (it == mask_channels_.end()) missing += " '" + readout_sources_[k] + "'";
+    }
+    if (!missing.empty())
+      std::cerr << "[hound_mapping_dora] WARN mask readout: prompts not active, their bits stay 0:" << missing << "\n";
+  }
+
+  void sendMaskMap(const Job& job, const double origin[3]) {
+    const int64_t h = job.maps.height, w = job.maps.width, c = static_cast<int64_t>(job.mask_channels.size());
+    const size_t n = static_cast<size_t>(h * w);
+    std::vector<dm::Field> items;
+    for (int64_t i = 0; i < c; ++i) items.push_back({"i" + std::to_string(i), dm::arr_str(job.mask_channels[i])});
+    std::vector<dm::Field> body = {
+        {"stamp", dm::arr_f64(static_cast<double>(job.stamp_ns) * 1e-9)},
+        {"stamp_ns", dm::arr_i64(job.stamp_ns)},
+        {"frame_id", dm::arr_str(global_frame_)},
+        {"resolution", dm::arr_f64(job.maps.resolution)},
+        {"width", dm::arr_i64(w)},
+        {"height", dm::arr_i64(h)},
+        {"origin", dm::arr_nd(origin, 3 * sizeof(double), {3}, "<f8")},
+        {"channels", dm::arr_struct({{"__list__", dm::arr_bool(true)}, {"items", dm::arr_struct(items)}})},
+        {"weight", dm::arr_nd(job.mask_weight.data(), n * sizeof(float), {h, w}, "<f4")}};
+    if (!job.mask_word.empty()) {
+      // one word per cell, bit k = outputs[k] (the readout sidecar; names are "<name>@<region>")
+      std::vector<dm::Field> outs;
+      for (size_t i = 0; i < job.mask_outputs.size(); ++i)
+        outs.push_back({"i" + std::to_string(i), dm::arr_str(job.mask_outputs[i])});
+      body.push_back({"outputs", dm::arr_struct({{"__list__", dm::arr_bool(true)}, {"items", dm::arr_struct(outs)}})});
+      body.push_back({"word", dm::arr_nd(job.mask_word.data(), n * sizeof(uint64_t), {h, w}, "<u8")});
+    } else {
+      body.push_back({"floor_bits", dm::arr_nd(job.mask_floor.data(), n * sizeof(uint64_t), {h, w}, "<u8")});
+      body.push_back({"column_bits", dm::arr_nd(job.mask_column.data(), n * sizeof(uint64_t), {h, w}, "<u8")});
+    }
+    if (!job.mask_logodds.empty())
+      body.push_back({"floor_logodds", dm::arr_nd(job.mask_logodds.data(), c * n, {c, h, w}, "|i1")});
+    auto msg = dm::encode("mask_map", body);
+    auto meta = new_metadata();
+    meta->set_float("mask_bev_ms", job.mask_bev_ms);
+    node_.send("mask_map", msg, std::move(meta));
+  }
+
   const Params& P_;
   dm::Node node_;
   std::unique_ptr<MapperCore> mapper_;
   std::unique_ptr<ElevationCostExtractor> extractor_, finish_extractor_;
   std::unique_ptr<PriorBevGpu> prior_bev_;
+  std::unique_ptr<PriorColumnsGpu> prior_columns_;
+  bool prior_bits_{false};
   std::unique_ptr<LethalOverlayGpu> lethal_overlay_;
   std::string prior_layer_cake_path_, lethal_map_path_, lethal_overlay_frame_;
   std::vector<double> prior_xyz_yaw_{0.0, 0.0, 0.0, 0.0};
@@ -1118,6 +1429,7 @@ class MappingDoraNode {
   std::mutex inbox_mu_;
   std::shared_ptr<dm::Message> pending_lidar_;
   std::shared_ptr<dm::Message> pending_soft_;
+  std::shared_ptr<dm::Message> pending_mask_;
 
   // soft maps (worker thread only)
   bool use_soft_maps_{false};
@@ -1128,6 +1440,24 @@ class MappingDoraNode {
   std::vector<std::string> soft_channels_;
   int64_t soft_prompt_version_{-1};
   std::map<std::string, int64_t> soft_last_ns_;
+
+  // mask layer (worker thread only)
+  bool use_mask_maps_{false}, mask_publish_logodds_{false};
+  std::string mask_frame_template_;
+  int mask_ray_sub_{1};
+  float mask_z_min_rel_{-1.f}, mask_z_max_rel_{1.5f}, mask_weight_min_{1e-3f};
+  std::unique_ptr<MaskMap> mask_;
+  std::vector<std::string> mask_channels_;
+  int64_t mask_prompt_version_{-1};
+  // one-word readout sidecar (mask_readout_file): output names, source prompts, regions; resolved per prompt list
+  std::string mask_readout_file_;
+  bool log_contact_{false};
+  float base_to_contact_m_{0.f};
+  int64_t last_contact_log_ns_{0};
+  std::vector<std::string> readout_names_, readout_sources_;
+  std::vector<MaskRegion> readout_regions_;
+  MaskReadout mask_readout_;
+  std::map<std::string, int64_t> mask_last_ns_;
 
   std::mutex wake_mu_;
   std::condition_variable wake_cv_;

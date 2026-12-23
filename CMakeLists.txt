@@ -34,8 +34,10 @@ add_library(hound_mapping_core
   src/prior_bev_gpu.cpp
   src/lethal_overlay_gpu.cpp
   cuda/tsdf_color_to_bev.cu
+  cuda/prior_columns_gpu.cu
   cuda/soft_appearance_integrator.cu
   cuda/soft_feature_map.cu
+  cuda/mask_map.cu
 )
 target_include_directories(hound_mapping_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -104,6 +106,17 @@ target_link_libraries(soft_feature_check hound_mapping_core nvblox::nvblox_lib)
 set_target_properties(soft_feature_check PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "87")
 target_compile_options(soft_feature_check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 
+# Pre-run check: mask layer (int8 log-odds per prompt) against a CPU reference, BEV bits.
+add_executable(mask_map_check self_test/mask_map_check.cu)
+target_link_libraries(mask_map_check hound_mapping_core nvblox::nvblox_lib)
+set_target_properties(mask_map_check PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "87")
+target_compile_options(mask_map_check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+
+# Pre-run check: terrain hugger floor rule on a synthetic scene of occupancy bits (self_test/terrain_hugger_check.cu).
+add_executable(terrain_hugger_check self_test/terrain_hugger_check.cu)
+target_include_directories(terrain_hugger_check PRIVATE include)
+set_target_properties(terrain_hugger_check PROPERTIES CUDA_ARCHITECTURES "87")
+
 add_executable(layercake_to_bev src/layercake_to_bev.cpp)
 target_link_libraries(layercake_to_bev
   hound_mapping_core
@@ -146,7 +159,7 @@ endif()
 
 install(TARGETS
   hound_mapping_core mapping_node smoke_rail_mapper layercake_to_mesh_node
-  layercake_to_bev soft_feature_check
+  layercake_to_bev soft_feature_check mask_map_check
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}

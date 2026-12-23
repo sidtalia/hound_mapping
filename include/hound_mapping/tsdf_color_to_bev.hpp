@@ -7,6 +7,7 @@
 
 #include "hound_mapping/lethal_overlay_gpu.hpp"
 #include "hound_mapping/prior_bev_gpu.hpp"
+#include "hound_mapping/prior_columns_gpu.hpp"
 
 namespace hound_mapping {
 
@@ -41,6 +42,15 @@ struct TsdfColorToBevParams {
   float color_z_column_above_m = 0.f;
   /// Unused in tsdf_color_to_bev; passed through for callers that also slope.
   float lethal_slope_deg = 60.f;
+  /// Floor rule. 0: top-most occupied bin of the column (robot_height_m has no effect). 1: terrain hugger
+  /// (terrain_hugger.cuh): walk the straight x,y line from the robot's wheel contact (robot_x, robot_y, contact_z)
+  /// to the cell, a drone robot_height_m above the floor landing column by column.
+  int floor_rule = 0;
+  float robot_x = 0.f;
+  float robot_y = 0.f;
+  float contact_z = 0.f;
+  /// Prior column store (prior_columns_gpu.hpp), or null. Fills cells with no live voxel and fuses live floors.
+  PriorColumnsGpu* prior_columns = nullptr;
 };
 
 /// Persistent device scratch for BEV extraction (realloc only when size grows).

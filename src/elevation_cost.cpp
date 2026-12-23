@@ -241,6 +241,15 @@ LocalMaps ElevationCostExtractor::extractBevGrid(
   p.color_z_search_half_band_m = config_.color_z_search_half_band_m;
   p.color_z_column_above_m = config_.color_z_column_above_m;
   p.lethal_slope_deg = config_.lethal_slope_deg;
+  // Terrain hugger only for robot-centred extracts (extractBev sets hug_ for this one call).
+  if (hug_.armed) {
+    p.floor_rule = 1;
+    p.robot_x = hug_.x;
+    p.robot_y = hug_.y;
+    p.contact_z = hug_.contact_z;
+    hug_.armed = false;
+  }
+  p.prior_columns = prior_columns_;   // set after any startup prior bake, so the bake never sees it
 
   const PriorBevGpu* prior_arg =
       (use_prior && prior_ && prior_->enabled) ? prior_ : nullptr;
@@ -263,6 +272,9 @@ LocalMaps ElevationCostExtractor::extractBevGrid(
   out.observed = observed_.clone();
   out.cost = cost_.clone();
   out.luminance = luminance_.clone();
+  if (prior_columns_ && prior_columns_->enabled() &&
+      prior_columns_->last_sigma.size() == static_cast<size_t>(width) * static_cast<size_t>(height))
+    out.elevation_std = cv::Mat(height, width, CV_32FC1, prior_columns_->last_sigma.data()).clone();
 
   if (timing) {
     timing->bev_ms = bev_ms;
@@ -290,6 +302,10 @@ LocalMaps ElevationCostExtractor::extractBev(
   const float origin_y = center_L.y() - half * res;
   const float z_min = clearing_z_L + config_.elev_z_min_rel;
   const float z_max = clearing_z_L + config_.elev_z_max_rel;
+  if (config_.floor_rule == 1) {
+    // wheel contact: base_to_contact_m below the clearing frame (base_link), robot assumed near level
+    hug_ = {true, center_L.x(), center_L.y(), clearing_z_L - config_.base_to_contact_m};
+  }
   return extractBevGrid(
       tsdf, color, origin_x, origin_y, width, height, z_min, z_max,
       clearing_z_L, timing, /*use_prior=*/true);
