@@ -1,0 +1,60 @@
+# v2 (2026-12-22): same sources as v1; tiles also keep label_set (every merged member label, columns.py).
+# Campus tile set: HallPass buildings (UW internal drawings: keep within UW, do not publish) + campus exterior mesh +
+# the 2026-08-30 bag + 3DEP. Paths are relative to the data workspace (~/catkin_ws/src/hound_mujoco); run from there:
+#   .venv/bin/python ../hound_mapping/utilities/tools/prior_tiles.py build ../hound_mapping/utilities/configs/tiles_campus_v2.yaml
+grid: {epsg: 32610, tile_m: 32.0, res: 0.05}
+root: data/prior_tiles/campus_v2
+classes: default                                     # hound_prior/prior_classes.yaml
+split_touching_labels: true    # v2: touching ranges of different classes stay apart (each keeps its height)
+region: [552000, 5277888, 552320, 5278112]           # run-adapter sources clipped to the six buildings + ~20 m
+slice:
+  mapper_params: data/jetson_dora/soft_full_x1_2hz_obs/params.yaml
+  rule: mapper
+priority:                                            # per pixel, first valid source wins
+  geometry: [hallpass, bag, als, campus, dep3]       # CAD inside buildings, robot lidar, airborne lidar, campus mesh
+  semantics: [hallpass, bag, als, campus]
+  material: [bag, campus]
+semantic_z_tol: 0.3
+loader: {hysteresis: 0.25}
+sources:
+  - name: hallpass                                   # floors, walls, doors, stairs, lifts of the six buildings
+    type: hallpass
+    path: data/hallpass_v1/hallpass-buildings-v1
+    conf: 4.6                                        # CAD; furniture (placeholders) gets furniture_conf
+    furniture_conf: 1.4
+    z_std: 0.03                                      # walls; floors take z_std_by_status (placeholder 0.3, drawing 0.05)
+  - name: campus                                     # HallPass campus exterior: 3DEP ground, OSM paths, shells, trees
+    type: mesh
+    path: data/hallpass_v1/hallpass-buildings-v1/campus/site_exterior.glb
+    georef: {E0: 552000.0, N0: 5277700.0}
+    label_map: [["^shell", building], ["^(crown|trunk)", vegetation], ["^paths_steps", stairs], ["^(paths|ground)", ground]]
+    material_map: [["^paths_grass", 1], ["^paths_(paved|asphalt|concrete|crossing)", 0]]
+    conf: {default: 2.3, stairs: 3.0}
+    z_std: 0.3
+  - name: als                                        # 3DEP airborne lidar (KingCo 2021), 340 m box over the campus
+    type: points
+    path: data/3dep/kingco2021_campus340m_full.npz
+    conf: {default: 2.0, building: 2.3, overhead: 1.5}
+    z_std: {default: 0.3, ground: 0.1}
+    col_res: 0.5                                     # above-ground columns (~4 points each at 15 pts/m2)
+    low_max: 2.5                                     # low solids (shrubs, walls, posts) vs roofs / canopy above
+    veg_mr: 0.3                                      # multi-return share: vegetation above, rigid below
+    roof_mr: 0.25                                    # high columns below this share, in patches >= roof_min_m2: roofs
+    roof_min_m2: 16.0
+  - name: bag
+    type: bag
+    gp: data/terrain/gp_both_struct_a3d.npz
+    struct: data/terrain/struct_class_a3d.npz
+    struct_feat: data/struct_feat_a3d.npz
+    material: data/terrain/material_a3d.npz
+    align: data/bag_0830_alignment_manual3d.json
+    sigma_h: 0.5
+    material_logodds: {lidar: 2.3, osm: 2.3, nearest: 0.0}
+    structure_conf: 2.3
+    building_h: 10.0
+    footprint_h: 0.8
+  - name: dep3
+    type: heightfield
+    gp: data/terrain/gp_dep_a3d.npz
+    align: data/bag_0830_alignment_manual3d.json
+    sigma_h: 0.5

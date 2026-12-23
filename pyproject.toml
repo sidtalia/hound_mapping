@@ -1,0 +1,35 @@
+# Python side of hound_mapping (the ROS / dora / CUDA side is built by colcon from package.xml + CMakeLists.txt; colcon
+# ignores this file). Two import packages:
+#   hound_prior        runtime, for the robot: tile grid, class table, column tiles, slicer, compose, 3x3 tile loader
+#   hound_prior_build  offline map processing (utilities/): tile builder and readers for IFC, DXF, meshes, HallPass,
+#                      airborne lidar, terrain. utilities/tools/ holds the command-line tools (not installed).
+# Robot:        pip install -e .              (numpy, pyyaml, scipy)
+# Workstation:  pip install -e ".[all]"       or only the readers you need, e.g. ".[build,dxf]"
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hound_mapping"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pyyaml", "scipy"]
+
+[project.optional-dependencies]
+geo   = ["pyproj>=3.6"]                          # lat/lon <-> UTM (TileGrid.to_utm / to_ll)
+build = ["hound_mapping[geo]", "matplotlib"]     # tile builder (polygon rasterising), plots of the CLI tools
+osm   = ["hound_mapping[geo]", "pillow"]         # OSM ways -> concept raster for the column store (osm_raster.py)
+ifc   = ["ifcopenshell==0.8.4.post1"]            # 0.9+ needs glibc >= 2.32
+dxf   = ["ezdxf>=1.4"]
+mesh  = ["trimesh>=4"]
+lidar = ["laspy[lazrs]>=2.5"]                    # fetch_3dep.py
+bag   = ["rosbags>=0.10"]                        # bag extraction, alignment and structure tools
+viz   = ["viser>=1.0"]                           # align3d_viser.py
+all   = ["hound_mapping[build,osm,ifc,dxf,mesh,lidar,bag,viz]"]
+
+[tool.setuptools]
+package-dir = { "hound_prior" = "hound_prior", "hound_prior_build" = "utilities/hound_prior_build" }
+packages = ["hound_prior", "hound_prior_build", "hound_prior_build.adapters"]
+
+[tool.setuptools.package-data]
+hound_prior = ["prior_classes.yaml"]

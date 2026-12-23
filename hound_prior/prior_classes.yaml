@@ -1,0 +1,109 @@
+# Prior classes for the tile system (prior_tiles/). ids 0-5 are the structure classes of structure_class.py and the
+# traction side-car; 6+ come from CAD / meshes. lethal: the prior lethal mask (1 free / 0 lethal).
+# rank: which label a merged interval keeps when two tops tie (door / elevator marks sit on the slab top).
+# material: traction material id of the side-car (0 paved, 1 grass, 2 structure); -1 = take it from the source.
+#
+# Semantic bits (mask64). The live map keeps one int8 log-odds per YOLOE prompt (kMaskLogOddsScale = 32 units per
+# nat, include/hound_mapping/mask_map.hpp). The prior gives the same thing per cell, so fusion is a sum.
+#   concepts  the 64 concepts of tmp/prompt_superset_v1.md, in bit order. Each has the prompt phrases that have
+#             stood for it (any prompts file version). The mapper resolves its active phrases to concepts by name,
+#             so a renamed or reordered prompt list cannot pick up another concept's prior. An unknown phrase
+#             gets no prior.
+#   bits      concepts a class is evidence FOR: +conf.
+#   not_bits  concepts a class rules out: -conf. Every other concept: 0 (the prior says nothing).
+#             Bits are not exclusive (a sidewalk cell can also be a curb ramp), so there is no "-conf on the rest".
+#   groups    named concept lists, usable inside bits / not_bits.
+#   materials the side-car material of a cell votes the same way, with the material's own conf.
+#   live_update  the live mask layer's clamp (MaskUpdateParams in include/hound_mapping/mask_map.hpp; keep in step).
+#             The prior is capped so that live evidence always wins: a live voxel at its lower clamp turns off the
+#             strongest positive prior (prior + live <= 0), and one at its upper clamp turns on the strongest negative
+#             prior. With 0.12 / 0.97 the prior range is [-110, +64] int8 = [-3.44, +2.0] nats.
+live_update: {prob_min: 0.12, prob_max: 0.97}
+concepts:
+  road: [paved road, road, asphalt]
+  sidewalk: [paved walkway, sidewalk]
+  crosswalk: [zebra crossing, crosswalk]
+  curb: [kerb, curb]
+  curb_ramp: [curb ramp]
+  ramp: [access ramp, ramp]
+  gravel: [crushed stone, gravel]
+  dirt: [dirt trail, dirt]
+  mud: [muddy path, mud]
+  sand: [sandy ground, sand]
+  mulch: [mulch bed, mulch]
+  grass: [grass]
+  tall_grass: [long grass, tall grass]
+  water: [water, puddle]
+  floor: [tiled floor, floor]
+  carpet: [area rug, carpet, rug]
+  stairs: [steps, stairs]
+  escalator: [moving staircase, escalator]
+  wall: [wall]
+  ceiling: [ceiling]
+  window: [large window, window, glass wall]
+  fence: [chain-link fence, fence]
+  railing: [metal railing, railing, handrail]
+  column: [concrete pillar, column, pillar]
+  door: [double door, door]
+  glass_door: [glass doors, glass door]
+  elevator_door: [elevator, elevator door]
+  gate: [fence gate, gate]
+  door_handle: [door handle]
+  push_button: [push button]
+  tree: [trees, tree]
+  tree_trunk: [slender trunk, tree trunk]
+  bush: [green bush, bush, hedge]
+  potted_plant: [potted plant]
+  log: [log]
+  rock: [large rock, rock, boulder]
+  sky: [clouds, sky]
+  person: [person]
+  bicycle: [bicycle]
+  scooter: [scooter]
+  car: [car]
+  truck: [truck]
+  bus: [bus]
+  dog: [dog]
+  pole: [light pole, pole]
+  street_light: [street lamp, street light]
+  traffic_sign: [traffic sign]
+  sign_board: [signboard, sign board]
+  traffic_light: [traffic light]
+  traffic_cone: [traffic cone]
+  bollard: [bollard]
+  bench: [park bench, bench]
+  trash_can: [garbage bin, trash can]
+  bike_rack: [row of metal hoops, bike rack]
+  chair: [chair]
+  table: [coffee table, table, desk]
+  couch: [couch]
+  shelf: [shelving unit, shelf]
+  cabinet: [storage cabinet, cabinet]
+  counter: [reception desk, counter]
+  box: [storage box, box]
+  cart: [trolley, cart]
+  whiteboard: [whiteboard]
+  light_switch: [light switch]
+groups:
+  ground_surface: [road, sidewalk, crosswalk, curb_ramp, ramp, gravel, dirt, mud, sand, mulch, grass, tall_grass, water,
+                   floor, carpet, stairs, escalator]
+  outdoor_surface: [road, sidewalk, crosswalk, curb, curb_ramp, gravel, dirt, mud, sand, mulch, grass, tall_grass, water]
+  soft_surface: [gravel, dirt, mud, sand, mulch, grass, tall_grass, water]
+materials:
+  0: {name: paved, bits: [], not_bits: [soft_surface, floor, carpet]}
+  1: {name: grass, bits: [grass], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+classes:
+  - {id: 0,  name: ground,     lethal: false, rank: 0, material: -1, bits: [], not_bits: []}
+  - {id: 1,  name: building,   lethal: true,  rank: 1, material: 2, bits: [wall], not_bits: [ground_surface]}
+  - {id: 2,  name: rigid,      lethal: true,  rank: 1, material: 2, bits: [], not_bits: [ground_surface]}
+  - {id: 3,  name: vegetation, lethal: true,  rank: 1, material: 2, bits: [], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {id: 4,  name: overhead,   lethal: false, rank: 0, material: -1, bits: [], not_bits: []}
+  - {id: 5,  name: transient,  lethal: false, rank: 0, material: -1, in_prior: false, bits: [], not_bits: []}
+  - {id: 6,  name: floor,      lethal: false, rank: 0, material: 0, bits: [floor], not_bits: [outdoor_surface]}
+  - {id: 7,  name: stairs,     lethal: false, rank: 3, material: 2, bits: [stairs], not_bits: [ramp, curb_ramp, soft_surface]}
+  - {id: 8,  name: elevator,   lethal: false, rank: 4, material: 0, bits: [elevator_door], not_bits: [outdoor_surface, stairs]}
+  - {id: 9,  name: door,       lethal: false, rank: 4, material: 0, bits: [door], not_bits: [soft_surface, stairs]}
+  - {id: 10, name: ramp,       lethal: false, rank: 2, material: 0, bits: [ramp], not_bits: [stairs, soft_surface]}
+  - {id: 11, name: wall,       lethal: true,  rank: 1, material: 2, bits: [wall], not_bits: [ground_surface]}
+  - {id: 12, name: furniture,  lethal: true,  rank: 1, material: 2, bits: [], not_bits: [ground_surface]}
+  - {id: 13, name: ceiling,    lethal: false, rank: 0, material: 2, bits: [], not_bits: []}

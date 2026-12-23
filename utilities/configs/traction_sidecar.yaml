@@ -1,0 +1,56 @@
+# Traction side-car for the prior map: a small table, not a per-cell layer.
+# The prior's material layer stores one id per cell; this table gives each id its tire and cost parameters.
+# Status: prototype, from one bag (hound_2026_08_30-17_13_10, Allen backside). Not on the Jetson yet.
+
+version: 1
+frame_note: material ids are the "label" layer of data/terrain/material_a3d.npz (utilities/tools/material_map.py)
+
+tire_model:
+  # Simplified combined-slip Pacejka, as in the MPPI dynamics (SSoT): F = N * D * sin(C * atan(B * sigma)),
+  # sigma_x = (w r - v_x) / max(|w r|, v_eps), sigma_y = -v_y / max(|w r|, v_eps).
+  B: 6.8        # shared, from the MPPI parameters (not fitted)
+  C: 1.5        # shared, from the MPPI parameters (not fitted)
+  v_eps: 0.5    # m/s
+  rolling_resistance: "moment c_rr * N * r * tanh(w r / 0.1) against the wheel spin, per wheel"
+
+materials:
+  - id: 0
+    name: paved
+    D: 1.1675          # peak friction (fitted)
+    c_rr: 0.0001       # rolling-resistance coefficient (fitted; ~0)
+    lethal: false
+    live_channels: [pavement, asphalt, ground]   # YOLOE channels that are evidence for this material
+  - id: 1
+    name: grass
+    D: 0.4660          # fitted
+    c_rr: 0.0678       # fitted
+    lethal: false
+    live_channels: [grass]
+  - id: 2
+    name: structure
+    D: 0.8             # not fitted: the car never drove on it (MuJoCo default)
+    c_rr: 0.015        # not fitted
+    lethal: null       # decided by the structure class below
+
+structure_classes:
+  # "cls" layer of data/terrain/struct_class_a3d.npz (utilities/tools/structure_class.py)
+  # in_prior defaults to true
+  - {id: 1, name: building,   lethal: true}
+  - {id: 2, name: rigid,      lethal: true}    # walls, pillars, railings, steps, trunks, benches (Sid: walls/railings stay lethal)
+  - {id: 3, name: vegetation, lethal: true}    # bushes (Sid, 2026-12-17)
+  - {id: 4, name: overhead,   lethal: false}   # canopy / roofs above the car: the ground continues under it
+  - {id: 5, name: transient,  lethal: false, in_prior: false}   # people in the bag: left out of the prior (Sid); the live
+                                                               # map handles them. What they sat on (a bench) goes too.
+
+fit:
+  # Per-surface CMA-ES fit on 8 s replay windows started from the logged state (hound_mujoco tools/replay_fit.py, data/fits/fit_mat_a3d.json)
+  windows: data/replay_windows_8s_a3d.npz   # 29 windows: 17 train, 12 test (time blocks)
+  free: [D_paved, D_grass, crr_paved, crr_grass, steer_delay]
+  steer_delay_s: 0.0994
+  test_loss: {default: 5.27, fitted: 4.57}
+  test_rmse_wheel_mps: {default: 0.071, fitted: 0.055}
+  uncertainty: none computed (one bag, one seed)
+
+semantic_prior:
+  # Log-odds strength of the OSM grass/paved prior: logit(accuracy of OSM vs the lidar-intensity labels)
+  osm_logodds: 2.3        # logit(0.909), full-bag interleaved split (data/proto/sem_full_blocks_painted.json)

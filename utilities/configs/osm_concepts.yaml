@@ -1,0 +1,67 @@
+# OSM -> canonical concepts (Sid 2026-12-23: our concepts stay canonical; OSM categories are translated into them).
+# Concept and group names are those of hound_prior/prior_classes.yaml (concepts / groups); an unknown name is an error.
+# Each way (or multipolygon) takes the FIRST rule that matches it. A rule matches when every key in `match` has one of
+# the listed values ("~" = key absent, "*" = any value). geom: area (closed ways and multipolygons: filled) or line
+# (buffered to the way's `width` tag, else `width`). Rasters paint rules in increasing `z`, so a footway (z 50) lies on
+# the lawn (z 20) it crosses. The rule's bits / not_bits go on the cell's ground range (bottom range, non-CAD sources)
+# where the classes of that range say nothing about the concept, at `conf` nats (capped as all prior bits).
+conf: 2.3
+skip:                                  # ways not on the ground surface we drive on
+  indoor: ["yes", "room", "corridor", "area"]
+  tunnel: ["*"]
+  location: [underground, indoor]
+  bridge: ["*"]
+  covered: ["yes"]
+not_paved: &not_paved [soft_surface, floor, carpet, escalator]
+rules:
+  # --- water first: ponds and fountains also carry barrier=kerb ------------------------------------------------------
+  - {name: water,         geom: area, z: 35, match: {natural: [water]},
+     bits: [water], not_bits: [road, sidewalk, crosswalk, grass, tall_grass, floor, carpet, stairs]}
+  - {name: fountain,      geom: area, z: 35, match: {amenity: [fountain]},
+     bits: [water], not_bits: [road, sidewalk, crosswalk, grass, tall_grass, floor, carpet, stairs]}
+  # --- lines: steps, crossings, paths, roads, kerbs, walls, hedges ---------------------------------------------------
+  - {name: steps,         geom: line, width: 3.0, z: 60, match: {highway: [steps]},
+     bits: [stairs], not_bits: [soft_surface, floor, carpet, ramp, curb_ramp]}
+  - {name: kerb,          geom: line, width: 0.3, z: 58, match: {barrier: [kerb]}, bits: [curb]}
+  - {name: wall,          geom: line, width: 0.4, z: 57, match: {barrier: [wall, retaining_wall]},
+     bits: [wall], not_bits: [ground_surface]}
+  - {name: hedge,         geom: line, width: 1.0, z: 56, match: {barrier: [hedge]},
+     bits: [bush], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: crossing,      geom: line, width: 3.0, z: 55, match: {footway: [crossing]},
+     bits: [crosswalk], not_bits: [soft_surface, floor, carpet, stairs]}
+  - {name: path_gravel,   geom: line, width: 2.0, z: 51,
+     match: {highway: [footway, path, cycleway, pedestrian, track], surface: [gravel, fine_gravel, compacted, pebblestone]},
+     bits: [gravel], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: path_dirt,     geom: line, width: 1.5, z: 51,
+     match: {highway: [footway, path, cycleway, pedestrian, track], surface: [dirt, ground, earth, unpaved, mud]},
+     bits: [dirt], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: path_grass,    geom: line, width: 1.5, z: 51,
+     match: {highway: [footway, path, cycleway, pedestrian, track], surface: [grass]},
+     bits: [grass], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: pedestrian_area, geom: area, z: 40, match: {highway: [pedestrian, footway], area: ["yes"]},
+     bits: [sidewalk], not_bits: *not_paved}
+  - {name: footway,       geom: line, width: 2.5, z: 50, match: {highway: [footway, path, cycleway, pedestrian, corridor]},
+     bits: [sidewalk], not_bits: *not_paved}
+  - {name: road,          geom: line, z: 45,
+     width: {service: 5.0, unclassified: 7.0, residential: 7.0, living_street: 6.0, tertiary: 9.0, secondary: 11.0,
+             primary: 14.0, primary_link: 7.0, secondary_link: 7.0, tertiary_link: 6.0},
+     match: {highway: [service, unclassified, residential, living_street, tertiary, secondary, primary, primary_link,
+                       secondary_link, tertiary_link]},
+     bits: [road], not_bits: *not_paved}
+  # --- areas ------------------------------------------------------------------------------------------------------
+  - {name: road_area,     geom: area, z: 30, match: {"area:highway": ["*"]}, bits: [road], not_bits: *not_paved}
+  - {name: parking,       geom: area, z: 30, match: {amenity: [parking]}, bits: [road], not_bits: *not_paved}
+  - {name: shrubbery,     geom: area, z: 26, match: {natural: [shrubbery, scrub]},
+     bits: [bush], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: flowerbed,     geom: area, z: 25, match: {landuse: [flowerbed]},
+     bits: [mulch], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: sand,          geom: area, z: 24, match: {natural: [sand, beach]},
+     bits: [sand], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: grass,         geom: area, z: 20, match: {landuse: [grass, meadow, village_green]},
+     bits: [grass], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: grassland,     geom: area, z: 20, match: {natural: [grassland, heath]},
+     bits: [grass], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: grass_surface, geom: area, z: 20, match: {surface: [grass]},
+     bits: [grass], not_bits: [road, sidewalk, crosswalk, floor, carpet, stairs]}
+  - {name: paved_area,    geom: area, z: 15, match: {surface: [concrete, asphalt, paved, paving_stones, sett], area: ["yes"]},
+     bits: [], not_bits: *not_paved}
