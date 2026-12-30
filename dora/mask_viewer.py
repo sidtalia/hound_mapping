@@ -147,6 +147,8 @@ for ev in node:
         state["n_local"] += 1
     elif ev["id"] == "mask_map":
         _, b = decode(ev["value"])
+        if "word" in b:  # mask_readout_file: one word, each output's name says its region, so both layers show it
+            b["channels"], b["floor_bits"], b["column_bits"] = b["outputs"], b["word"], b["word"]
         state["n_mask"] += 1
         if not checks:
             make_checks([str(c) for c in b["channels"]])
