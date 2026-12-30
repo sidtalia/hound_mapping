@@ -5,6 +5,15 @@ It runs the same hot path as `mapping_node.cpp`: integrate depth and lidar, clea
 It shares `MapperCore`, `ElevationCostExtractor`, `OdomPoseBuffer`, `PriorBevGpu` and `LethalOverlayGpu` with the ROS node.
 The prior BEV (`prior_layer_cake_path`, `prior_fill_enabled`, `prior_xyz_yaw`) and the lethal overlay (`lethal_map_path`) work as in the ROS node.
 
+## Prior map
+
+`prior_columns_path` names a store of height ranges per 5 cm cell (`hound_mujoco/prior_tiles/column_store.py` builds it). The mapper takes from it the floor of cells without a live surface (`observed` = 200), blends live floors with it, and adds its evidence to the prompt bits. Live wins.
+
+- **Position**: input `map_odom` from the mesh PF, new for every map. `composite_sensing/dora/dataflow.py` connects it. The PF's mesh, the store and the lethal overlay must be in one frame: make the mesh with `utilities/tools/store_mesh.py`, then its `.traversable` file with composite_sensing's `make_traversable`.
+- **No position, no prior**: before the first `map_odom`, and when the newest is older than `prior_max_age_s` (2 s), the map is live only. The log says `prior columns on` / `off`.
+- **A wrong position fills nothing**: at least `prior_min_agree` (0.75) of the live floor must agree with the prior in height. A lost PF still sends positions, so this check is in the mapper. It does not see a shift on flat ground.
+- `prior_columns_xyz_yaw` is a fixed position, for tests without a PF. The first `map_odom` replaces it.
+
 ## Messages
 
 All messages are self-describing Arrow structs (`dora_io.py` in `perception_models`, branch `praxis`).

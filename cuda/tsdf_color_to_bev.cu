@@ -125,8 +125,10 @@ __global__ void prior_columns_fill_kernel(
   // Only cells the live-only pass left without a floor and with no live surface in the window; bins the live map
   // saw free stay free (live wins per bin).
   if (live == 0u && observed[cell] == 0) {
-    const int p = priorColumnCell(pc, origin_x + (ix + 0.5f) * resolution, origin_y + (iy + 0.5f) * resolution);
+    const float x = origin_x + (ix + 0.5f) * resolution, y = origin_y + (iy + 0.5f) * resolution;
+    const int p = priorColumnCell(pc, x, y);
     if (p >= 0) {
+      pc.tz = priorTz(pc, x, y);
       uint32_t* col = occ_bits + cell * n_words;
       for (uint32_t k = pc.start[p]; k < pc.start[p + 1]; ++k) {
         const int a = max(0, priorBin(z_max, step, pc.z_hi[k] + pc.tz));
@@ -414,6 +416,7 @@ __global__ void finalize_from_bits_kernel(
   // is fused with the nearest prior floor (Kalman, gated).
   if (found && pc.enabled) {
     const int p = priorColumnCell(pc, x, y);
+    pc.tz = priorTz(pc, x, y);
     if (pass == 1 && p >= 0) {
       bool lethal = false;
       float zs = 0.f;
@@ -438,6 +441,7 @@ __global__ void finalize_from_bits_kernel(
     }
     if (pass == 0 && pc.cell_sigma) pc.cell_sigma[cell] = pc.live_sigma;   // live floor (replaced below if fused)
     if (pass == 0 && p >= 0) {
+      atomicAdd(&pc.counters[3], 1u);
       float zp = 0.f, zs = 0.f;
       const float z_lo_w = z_max - static_cast<float>(nz) * step;
       if (priorNearestFloor(pc, p, surface_z, z_lo_w, z_max, robot_height_m, &zp, &zs)) {
@@ -793,7 +797,7 @@ void tsdf_color_to_bev(
   if (pcol && pcol->enabled()) {
     pcol->ensureCells(n);
     pcd = pcol->dev();
-    checkCuda(cudaMemsetAsync(pcd.counters, 0, 3 * sizeof(uint32_t), cuda_stream), "memset prior counters");
+    checkCuda(cudaMemsetAsync(pcd.counters, 0, 4 * sizeof(uint32_t), cuda_stream), "memset prior counters");
     checkCuda(cudaMemsetAsync(pcd.cell_from_prior, 0, static_cast<size_t>(n), cuda_stream), "memset prior cells");
     checkCuda(cudaMemsetAsync(pcd.cell_sigma, 0xff, static_cast<size_t>(n) * sizeof(float), cuda_stream),
               "memset prior sigma (all bytes 0xff = NaN)");
@@ -833,7 +837,16 @@ void tsdf_color_to_bev(
   checkCuda(cudaGetLastError(), "finalize_from_bits_kernel");
   };
   finalize(0);   // live bits only
-  if (pcd.enabled) {   // prior columns: fill the cells live left without a floor, run the floor rule on those
+  auto read_counters = [&]() {
+    checkCuda(cudaMemcpyAsync(pcol->last, pcd.counters, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cuda_stream),
+              "D2H prior counters");
+  };
+  if (pcd.enabled) {
+    read_counters();
+    cuda_stream.synchronize();
+  }
+  // prior columns: fill the cells live left without a floor, run the floor rule on those; only while live agrees with it
+  if (pcd.enabled && pcol->usable()) {
     prior_columns_fill_kernel<<<b2, t2, 0, cuda_stream>>>(
         pcd, params.origin_x, params.origin_y, params.resolution, params.width, params.height, params.z_max, step,
         nz, n_words, workspace->occ_bits_d, workspace->free_bits_d, workspace->obs_d);
@@ -841,8 +854,7 @@ void tsdf_color_to_bev(
     finalize(1);
   }
   if (pcd.enabled) {
-    checkCuda(cudaMemcpyAsync(pcol->last, pcd.counters, 3 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cuda_stream),
-              "D2H prior counters");
+    read_counters();
     pcol->last_sigma.resize(static_cast<size_t>(n));
     checkCuda(cudaMemcpyAsync(pcol->last_sigma.data(), pcd.cell_sigma, static_cast<size_t>(n) * sizeof(float),
                               cudaMemcpyDeviceToHost, cuda_stream),

@@ -118,6 +118,11 @@ add_executable(dyn_tracker_check self_test/dyn_tracker_check.cpp src/dyn_tracker
 target_include_directories(dyn_tracker_check PRIVATE include)
 target_link_libraries(dyn_tracker_check nvblox::nvblox_lib)  # for its Eigen; the tracker itself is plain C++
 
+# Pre-run check: pose of the prior column store at the robot (self_test/prior_align_check.cpp).
+add_executable(prior_align_check self_test/prior_align_check.cpp)
+target_include_directories(prior_align_check PRIVATE include)
+target_link_libraries(prior_align_check nvblox::nvblox_lib)  # for its Eigen
+
 # Pre-run check: terrain hugger floor rule on a synthetic scene of occupancy bits (self_test/terrain_hugger_check.cu).
 add_executable(terrain_hugger_check self_test/terrain_hugger_check.cu)
 target_include_directories(terrain_hugger_check PRIVATE include)

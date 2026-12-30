@@ -138,7 +138,7 @@ bool PriorColumnsGpu::load(const std::string& dir, std::string* msg) {
       return false;
     }
   }
-  if (cudaMalloc(&d_.counters, 3 * sizeof(uint32_t)) != cudaSuccess) {
+  if (cudaMalloc(&d_.counters, 4 * sizeof(uint32_t)) != cudaSuccess) {
     *msg = "cuda alloc counters";
     release();
     return false;
@@ -156,7 +156,7 @@ bool PriorColumnsGpu::load(const std::string& dir, std::string* msg) {
 }
 
 int PriorColumnsGpu::setChannels(const std::vector<std::string>& phrases, std::string* unmatched) {
-  if (!d_.enabled) return 0;
+  if (!d_.start) return 0;   // loaded is enough: the prompts often come before the first map_odom switches the prior on
   std::vector<int> concept_of(64, -1);
   int matched = 0;
   for (size_t c = 0; c < phrases.size() && c < 64; ++c) {

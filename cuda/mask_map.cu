@@ -244,6 +244,7 @@ __global__ void maskBevWordKernel(nvblox::Index3DDeviceHashMapType<MaskBlock> ha
   __syncthreads();
   if (!inside) return;
   const int pcell = use_prior ? priorColumnCell(pc, x, y) : -1;
+  pc.tz = priorTz(pc, x, y);
   const uint32_t ks = pcell >= 0 ? pc.start[pcell] : 0u, ke = pcell >= 0 ? pc.start[pcell + 1] : 0u;
   auto row_of = [&](uint32_t k) { return pc.pal_lo_chan + static_cast<size_t>(pc.pal[k]) * 64; };
 

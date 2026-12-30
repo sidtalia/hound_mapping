@@ -9,6 +9,8 @@
 //   odometry          {"stamp_ns", "pose": f64[7]}                                              T_odom_base
 //   depth_<camera>    camera_frame {"stamp_ns", "frame_id", "depth": f32[H,W] metres, "intrinsics": f64[3,3]}
 //   lidar             lidar_scan {"stamp_ns", "frame_id", "points": f32[N,3], optional "time": f32[N] seconds}
+//   map_odom          {"stamp_ns", "parent", "child", "pose": f64[7]}  T_map_odom from the mesh PF: places the prior column
+//                     store and the lethal overlay. The PF's mesh must be in the store's frame (utilities/tools/store_mesh.py)
 //   map_clear         any message: empty the TSDF
 //   save_layer_cake   any message: save the TSDF/color LayerCake to layer_cake_path
 //   soft_maps         YOLOE soft_maps {"channels": [str], "prompt_version", "cameras": [{"name", "stamp" (s),
@@ -425,7 +427,7 @@ class MappingDoraNode {
     int64_t stamp_ns{0};
     float clearing_z{0.f};
     double integrate_ms{0}, bev_ms{0}, loop1_ms{0}, soft_bev_ms{0}, soft_integrate_ms{0};
-    uint32_t prior_counts[3]{0, 0, 0};  // prior columns: filled, fused, contradicted cells
+    uint32_t prior_counts[4]{0, 0, 0, 0};  // prior columns: filled, fused, contradicted, live floor cells
     HoldoutStats holdout;
     // feature_map (soft layer on the BEV grid), empty when no soft maps were integrated
     std::vector<std::string> soft_channels;
@@ -599,6 +601,12 @@ class MappingDoraNode {
       }
       if (lethal_mask_loaded_ && applyLethalOverlayPose())  // like the ROS node's onTfStatic
         finish_extractor_->setLethalOverlay(lethal_overlay_.get());
+    } else if (id == "map_odom") {
+      const Eigen::Isometry3d T = isometryFromPose(msg.body["pose"].nd().as<double>());
+      std::lock_guard<std::mutex> lock(tf_mu_);
+      parent_of_[global_frame_] = {msg.body["parent"].str(), T};   // the lethal overlay looks it up before each publish
+      T_map_odom_ = T;
+      map_odom_ns_ = msg.body["stamp_ns"].i64();
     } else if (id == "lidar") {
       auto sp = std::make_shared<dm::Message>(std::move(msg));  // shared by the mapper and the dyn thread (read only)
       if (dyn_) pushDyn(sp, false);
@@ -888,6 +896,7 @@ class MappingDoraNode {
       if (mask_) mask_->clearOutsideRadius(T_L_clear.translation(), map_clearing_radius_m_);
     }
 
+    if (prior_columns_) placePriorColumns(stamp_ns, T_L_clear.translation().cast<double>());
     ExtractTiming bev_timing;
     Job job;
     job.maps = extractor_->extractBev(mapper_->mapper().tsdf_layer(), mapper_->mapper().color_layer(),
@@ -916,7 +925,7 @@ class MappingDoraNode {
     job.soft_integrate_ms = soft_integrate_ms;
     job.holdout = holdout;
     job.bev_ms = bev_timing.bev_ms;
-    if (prior_columns_) std::copy(prior_columns_->last, prior_columns_->last + 3, job.prior_counts);
+    if (prior_columns_) std::copy(prior_columns_->last, prior_columns_->last + 4, job.prior_counts);
     if (soft_ && !soft_channels_.empty() && job.maps.width > 0) {
       const auto t_s = Clock::now();
       SoftBevParams sp;
@@ -956,7 +965,7 @@ class MappingDoraNode {
         job.mask_word.resize(n);
         mask_->toBevWord(mp, c, mask_readout_, reinterpret_cast<const float*>(job.maps.elevation.data),
                          job.maps.observed.data, job.mask_word.data(), job.mask_weight.data(),
-                         prior_columns_ && prior_bits_ ? prior_columns_.get() : nullptr);
+                         prior_columns_ && prior_bits_ && prior_columns_->usable() ? prior_columns_.get() : nullptr);
         job.mask_outputs = readout_names_;
       } else {
         job.mask_floor.resize(n);
@@ -1157,10 +1166,28 @@ class MappingDoraNode {
   }
 
   // ---- prior column store (prior_columns_gpu.hpp; option 3, Sid 2026-12-22)
-  //   prior_columns_path: store dir ('' = off). prior_columns_xyz_yaw: T_odom_prior [tx, ty, tz, yaw]
-  //   (p_odom = R(yaw) p_prior + t; prior frame x = E - E0, y = N - N0, z absolute).
+  //   prior_columns_path: store dir ('' = off). Its pose comes from the map_odom input. prior_columns_xyz_yaw: a fixed
+  //   T_odom_prior [tx, ty, tz, yaw] until the first map_odom (p_odom = R(yaw) p_prior + t; prior frame x = E - E0,
+  //   y = N - N0, z absolute). prior_max_age_s: without a newer map_odom for this long the prior is off.
+  //   prior_min_agree: least share of live floors that must agree with the prior before it fills cells.
   //   prior_sigma_xy_m / prior_sigma_z_m: transform error; prior_live_sigma_m: live floor height std;
   //   prior_gate_k: Kalman gate in sigmas.
+  /// Before each BEV: the prior's pose at the robot from the newest map_odom, or the prior off while there is none.
+  void placePriorColumns(int64_t stamp_ns, const Eigen::Vector3d& robot) {
+    int64_t ns;
+    Eigen::Isometry3d T;
+    {
+      std::lock_guard<std::mutex> lock(tf_mu_);
+      ns = map_odom_ns_;
+      T = T_map_odom_;
+    }
+    const bool on = ns ? static_cast<double>(stamp_ns - ns) * 1e-9 <= prior_max_age_s_ : prior_fixed_;
+    if (on && ns) prior_columns_->alignAt(T.inverse(), robot);
+    prior_columns_->setActive(on);
+    if (on != prior_on_) std::cerr << "[hound_mapping_dora] prior columns " << (on ? "on\n" : "off: no recent map_odom\n");
+    prior_on_ = on;
+  }
+
   void maybeLoadPriorColumns(const Params& P) {
     const std::string dir = P.s("prior_columns_path", "");
     if (dir.empty()) return;
@@ -1173,8 +1200,12 @@ class MappingDoraNode {
       return;
     }
     std::vector<double> t{0.0, 0.0, 0.0, 0.0};
-    if (const auto v = P.list("prior_columns_xyz_yaw"); v.size() >= 4)
+    if (const auto v = P.list("prior_columns_xyz_yaw"); v.size() >= 4) {
       for (int i = 0; i < 4; ++i) t[i] = std::stod(v[i]);
+      prior_fixed_ = true;
+    }
+    prior_max_age_s_ = P.num("prior_max_age_s", 2.0);
+    prior_columns_->min_agree = P.f("prior_min_agree", prior_columns_->min_agree);
     prior_columns_->setTransform(static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2]),
                                  static_cast<float>(t[3]));
     prior_columns_->setSigmas(P.f("prior_sigma_xy_m", 0.3f), P.f("prior_sigma_z_m", 0.1f),
@@ -1283,9 +1314,14 @@ class MappingDoraNode {
       lethal_overlay_->enabled = false;
       return false;
     }
-    lethal_overlay_->tx = static_cast<float>(T.translation().x());
-    lethal_overlay_->ty = static_cast<float>(T.translation().y());
-    lethal_overlay_->yaw = static_cast<float>(std::atan2(T.linear()(1, 0), T.linear()(0, 0)));
+    // Taken at the robot: the map's zero height can be 40 m below it, where 1 deg of tilt moves the zones 0.7 m.
+    Eigen::Isometry3d T_odom_base = Eigen::Isometry3d::Identity();
+    odom_.latest(&T_odom_base);
+    PriorColumnsDev at;
+    alignPriorAt(T, T_odom_base.translation(), &at);
+    lethal_overlay_->tx = at.tx;
+    lethal_overlay_->ty = at.ty;
+    lethal_overlay_->yaw = at.yaw;
     lethal_overlay_->enabled = true;
     if (!lethal_pose_logged_) {
       lethal_pose_logged_ = true;
@@ -1589,6 +1625,7 @@ class MappingDoraNode {
       meta->set_float("prior_filled", job->prior_counts[0]);
       meta->set_float("prior_fused", job->prior_counts[1]);
       meta->set_float("prior_contradicted", job->prior_counts[2]);
+      meta->set_float("prior_live_floors", job->prior_counts[3]);
     }
     if (dyn_) {
       meta->set_float("dyn_scan_ms", dyn_side.scan_ms);      // mean per scan since the last map (dyn thread)
@@ -1734,6 +1771,10 @@ class MappingDoraNode {
   std::unique_ptr<PriorBevGpu> prior_bev_;
   std::unique_ptr<PriorColumnsGpu> prior_columns_;
   bool prior_bits_{false};
+  bool prior_fixed_{false}, prior_on_{false};
+  double prior_max_age_s_{2.0};
+  Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();   // with map_odom_ns_ (0 = none yet): under tf_mu_
+  int64_t map_odom_ns_{0};
   std::unique_ptr<LethalOverlayGpu> lethal_overlay_;
   std::string prior_layer_cake_path_, lethal_map_path_, lethal_overlay_frame_;
   std::vector<double> prior_xyz_yaw_{0.0, 0.0, 0.0, 0.0};
