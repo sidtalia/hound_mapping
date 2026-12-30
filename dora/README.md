@@ -83,6 +83,7 @@ A voxel is 64 int8 values and a float weight, 68 bytes.
 - `w` = the nvblox weighting function `mask_weighting_mode` (default `linear_with_max`, the lidar's: 1 up to 1 m, then 1/depth).
 - The mask is read at the nearest grid pixel, never interpolated. The YOLOE grid `K` puts pixel centres on integer coordinates, so the pixel is `floor(u + 0.5)`.
 - Order in a drain: depth, lidar, soft maps, then mask bits. Frame: `mask_frame_template` (default: `soft_frame_template`). Integrator geometry: the camera's color settings, except `mask_sphere_tracing_ray_subsampling_factor` (default 1).
+- `mask_decay_half_life_s` (default 1, 0 = off): TSDF voxels marked with one of `mask_decay_prompts` (default person, bicycle, car, truck) lose weight with this half-life, so what a movable thing leaves behind drops below `tsdf_weight_min` soon after the last lidar hit. A thing the lidar still hits stays. Surfaces no camera labelled do not fade.
 - A new prompt list empties the mask layer. `map_clear` and the radius clear also clear it.
 - `mask_map.floor_bits`: bit c set when the log-odds of prompt c in the closest weighted voxel around the BEV floor is above `logit(mask_prob_threshold)`. `column_bits`: the OR over the weighted voxels of the cell column (`elev_z_min_rel` to `elev_z_max_rel`). `weight`: weight of the floor voxel (0 = nothing at the floor). Voxels count as weighted from `mask_weight_min` (default 1e-3).
 
@@ -90,7 +91,7 @@ A voxel is 64 int8 values and a float weight, 68 bytes.
 dora/run_bag_dora.sh NAME MASK=1 PROMPTS_FILE=prompts.txt MASK_CONF=0.1 SPEED=0.5 DELAY_S=40 FEATURE_SAVE_EVERY_S=5
 ```
 
-`self_test/mask_map_check` integrates 12 frames of a synthetic scene and checks every updated voxel against a CPU reference (weight, all 64 channels, nearest pixel), the clamps, the BEV bits (bit 63 included), clear, and prints the integration time.
+`self_test/mask_map_check` integrates 12 frames of a synthetic scene and checks every updated voxel against a CPU reference (weight, all 64 channels, nearest pixel), the clamps, the BEV bits (bit 63 included), the decay of marked voxels, clear, and prints the integration time.
 Build with `-DCMAKE_BUILD_TYPE=Release` like the main build: without a build type, an nvblox debug check in the lidar path (`Image<float>` move, `stride_bytes % sizeof`) aborts the node.
 
 ## Not ported yet

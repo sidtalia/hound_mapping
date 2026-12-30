@@ -98,6 +98,13 @@ class MaskMap {
   /// bit c = prompt c. Only the first `channels` bits are integrated.
   void integrate(const uint64_t* bits_host, int rows, int cols, int channels, const nvblox::Transform& T_L_C,
                  const nvblox::Camera& camera, const nvblox::TsdfLayer& tsdf);
+  /// Prompts of movable things (bit c = prompt c; 0 = none). Set it before integrate(): only blocks painted from an image
+  /// that shows one of them are remembered for decayMarked().
+  void setDecayPrompts(uint64_t prompts);
+  /// Fade what movable things leave in the TSDF: the weight of every TSDF voxel whose mask voxel has one of the decay
+  /// prompts on is multiplied by `factor`. Lidar and depth hits add the weight back, so a thing in view stays.
+  /// Below kForgetWeight the TSDF voxel is emptied and its decay prompts go back to unknown.
+  void decayMarked(float factor, nvblox::TsdfLayer* tsdf);
   void clearOutsideRadius(const nvblox::Vector3f& center_L, float radius_m);
   void clear();
 

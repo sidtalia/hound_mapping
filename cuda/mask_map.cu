@@ -128,6 +128,33 @@ __global__ void integrateMaskKernel(const nvblox::Index3D* block_indices, const 
   v->weight = fminf(v->weight + w, rule.max_weight);
 }
 
+// Under one hit at the longest range (linear_with_max: 1/12 at 12 m), or far surfaces could never build up weight.
+constexpr float kForgetWeight = 0.02f;
+
+/// One thread per voxel of a mask block; the TSDF block at the same index has the same voxels.
+__global__ void decayMarkedKernel(const nvblox::Index3DDeviceHashMapType<nvblox::TsdfBlock> tsdf_hash,
+                                  const nvblox::Index3D* block_indices, MaskBlock** block_ptrs, uint64_t prompts,
+                                  int threshold, float factor, bool* any_marked) {
+  __shared__ nvblox::TsdfBlock* block;
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    block = nvblox::getBlockPtr<nvblox::TsdfVoxel>(tsdf_hash, block_indices[blockIdx.x]);
+    any_marked[blockIdx.x] = false;
+  }
+  __syncthreads();
+  MaskVoxel* v = &block_ptrs[blockIdx.x]->voxels[threadIdx.z][threadIdx.y][threadIdx.x];
+  bool marked = false;
+  for (uint64_t m = prompts; m != 0ull && !marked; m &= m - 1ull) marked = v->logodds[__ffsll(m) - 1] > threshold;
+  if (!marked) return;
+  any_marked[blockIdx.x] = true;
+  if (block == nullptr) return;
+  nvblox::TsdfVoxel* t = &block->voxels[threadIdx.z][threadIdx.y][threadIdx.x];
+  if (!(t->weight > 0.f)) return;
+  t->weight *= factor;
+  if (t->weight >= kForgetWeight) return;
+  *t = nvblox::TsdfVoxel();
+  for (uint64_t m = prompts; m != 0ull; m &= m - 1ull) v->logodds[__ffsll(m) - 1] = 0;
+}
+
 /// Closest voxel with weight >= weight_min in the 3x3x3 neighbourhood of p (as closestSoftVoxel).
 __device__ const MaskVoxel* closestMaskVoxel(nvblox::Index3DDeviceHashMapType<MaskBlock> hash, float block_size,
                                              float voxel_size, const nvblox::Vector3f& p, float weight_min) {
@@ -336,6 +363,8 @@ struct MaskMap::Impl {
   MaskUpdateParams update;
   MaskRule rule;
   int threshold = 0;  // log-odds units
+  uint64_t decay_prompts = 0;
+  nvblox::Index3DSet decay_blocks;  // blocks that may hold a voxel marked with a decay prompt
   // integration buffers
   nvblox::host_vector<nvblox::Index3D> idx_host;
   nvblox::device_vector<nvblox::Index3D> idx_device;
@@ -454,6 +483,34 @@ void MaskMap::integrate(const uint64_t* bits_host, int rows, int cols, int chann
       m.layer.block_size(), max_dist, depth_subsample, rule, m.ptrs_device.data());
   checkCuda(cudaPeekAtLastError(), "integrateMaskKernel");
   m.stream->synchronize();
+  if (std::any_of(bits_host, bits_host + npx, [&](uint64_t b) { return (b & m.decay_prompts) != 0; }))
+    m.decay_blocks.insert(blocks.begin(), blocks.end());
+}
+
+void MaskMap::setDecayPrompts(uint64_t prompts) {
+  impl_->decay_prompts = prompts;
+  impl_->decay_blocks.clear();
+}
+
+void MaskMap::decayMarked(float factor, nvblox::TsdfLayer* tsdf) {
+  Impl& m = *impl_;
+  std::vector<nvblox::Index3D> blocks;
+  for (const auto& b : m.decay_blocks)
+    if (m.layer.isBlockAllocated(b)) blocks.push_back(b);  // the radius clear may have dropped it
+  m.decay_blocks.clear();
+  if (blocks.empty()) return;
+  nvblox::transferBlockPointersToDeviceAsync<MaskBlock>(blocks, &m.layer, &m.ptrs_host, &m.ptrs_device, *m.stream);
+  nvblox::transferBlockIndicesToDeviceAsync(blocks, &m.idx_host, &m.idx_device, *m.stream);
+  m.band_device.resizeAsync(blocks.size(), *m.stream);
+  constexpr int k = MaskBlock::kVoxelsPerSide;
+  decayMarkedKernel<<<static_cast<int>(blocks.size()), dim3(k, k, k), 0, *m.stream>>>(
+      tsdf->getGpuLayerView(*m.stream).getHash().impl_, m.idx_device.data(), m.ptrs_device.data(),
+      m.decay_prompts, m.threshold, factor, m.band_device.data());
+  checkCuda(cudaPeekAtLastError(), "decayMarkedKernel");
+  m.band_host.copyFromAsync(m.band_device, *m.stream);
+  m.stream->synchronize();
+  for (size_t i = 0; i < blocks.size(); ++i)
+    if (m.band_host[i]) m.decay_blocks.insert(blocks[i]);
 }
 
 void MaskMap::clearOutsideRadius(const nvblox::Vector3f& center_L, float radius_m) {

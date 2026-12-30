@@ -7,7 +7,7 @@
 //       - unseen voxels keep their values.
 //  2. After 12 frames: always-on channels sit at the upper clamp, never-on at the lower clamp; BEV floor and
 //     column bits; bit 63.
-//  3. Clear. 4. Integration time with 64 channels.
+//  3. Decay: only TSDF voxels marked with a decayed prompt lose weight; forgotten ones lose the mark too. Clear. 4. Integration time with 64 channels.
 // Prints MASK_MAP_CHECK_OK or exits 1.
 #include <chrono>
 #include <cmath>
@@ -76,6 +76,7 @@ int main() {
   s.sphere_tracing_ray_subsampling_factor = 1;
   MaskMap mm(kVoxel);
   mm.applySettings(s);
+  mm.setDecayPrompts((1ull << 5) | (1ull << 1));  // for part 3; prompt 1 is never on
   const MaskUpdateParams up = mm.update();
   const float hit = logitUnits(up.prob_hit), miss = logitUnits(up.prob_miss);
   const float lo = std::fmax(-127.f, std::round(logitUnits(up.prob_min)));
@@ -242,7 +243,43 @@ int main() {
   }
   expect(threw, "a source channel >= the channel count is rejected");
 
-  // ---- 3. clear
+  // ---- 3. decay (bit 5 is on in part of the ground, off elsewhere)
+  {
+    nvblox::TsdfLayer& tl = core.mapper().tsdf_layer();
+    nvblox::TsdfLayer t0h(kVoxel, nvblox::MemoryType::kHost), t1h(kVoxel, nvblox::MemoryType::kHost),
+        t2h(kVoxel, nvblox::MemoryType::kHost);
+    MaskLayer m2(kVoxel, nvblox::MemoryType::kHost);
+    t0h.copyFrom(tl);
+    mm.decayMarked(0.5f, &tl);
+    t1h.copyFrom(tl);
+    for (int i = 0; i < 12; ++i) mm.decayMarked(0.5f, &tl);
+    t2h.copyFrom(tl);
+    m2.copyFrom(mm.layer());
+    size_t n_marked = 0, n_kept = 0, n_decay_bad = 0;
+    for (const nvblox::Index3D& bi : t0h.getAllBlockIndices()) {
+      const auto mb = prev.getBlockAtIndex(bi);
+      for (int i = 0; i < MaskBlock::kNumVoxels; ++i) {
+        const float w0 = (&t0h.getBlockAtIndex(bi)->voxels[0][0][0])[i].weight;
+        const float w1 = (&t1h.getBlockAtIndex(bi)->voxels[0][0][0])[i].weight;
+        const float w2 = (&t2h.getBlockAtIndex(bi)->voxels[0][0][0])[i].weight;
+        if (!(w0 > 0.1f)) continue;
+        if (mb && (&mb->voxels[0][0][0])[i].logodds[5] > 0) {
+          ++n_marked;
+          const int8_t* l = (&m2.getBlockAtIndex(bi)->voxels[0][0][0])[i].logodds;
+          if (std::fabs(w1 - 0.5f * w0) > 1e-6f || w2 != 0.f || l[5] != 0 || l[0] != (&mb->voxels[0][0][0])[i].logodds[0])
+            ++n_decay_bad;
+        } else {
+          ++n_kept;
+          if (w1 != w0 || w2 != w0) ++n_decay_bad;
+        }
+      }
+    }
+    std::printf("decay: %zu marked, %zu unmarked TSDF voxels, %zu wrong\n", n_marked, n_kept, n_decay_bad);
+    expect(n_marked > 100 && n_kept > 100, "decay sees marked and unmarked voxels");
+    expect(n_decay_bad == 0, "marked voxels halve, then empty with the mark cleared; the others keep their weight");
+  }
+
+  // ---- 3b. clear
   mm.clearOutsideRadius(Eigen::Vector3f(0.f, 0.f, 0.f), 0.1f);
   const size_t after_radius = mm.layer().numBlocks();
   // ---- 4. timing (64 channels, 160 x 90 grid)

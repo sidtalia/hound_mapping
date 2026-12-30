@@ -433,7 +433,7 @@ class MappingDoraNode {
     std::vector<std::string> soft_channels;
     std::vector<uint16_t> soft_floor, soft_colmax, soft_weight;
     // mask_map (mask layer on the BEV grid), empty when no mask bits were integrated
-    double mask_integrate_ms{0}, mask_bev_ms{0};
+    double mask_integrate_ms{0}, mask_decay_ms{0}, mask_bev_ms{0};
     std::vector<std::string> mask_channels;
     std::vector<uint64_t> mask_floor, mask_column, mask_word;  // word: with mask_readout_file (then no floor/column)
     std::vector<std::string> mask_outputs;
@@ -553,6 +553,9 @@ class MappingDoraNode {
     mask_frame_template_ = P_.s("mask_frame_template", soft_frame_template_);
     mask_ray_sub_ = P_.i("mask_sphere_tracing_ray_subsampling_factor", 1);
     mask_publish_logodds_ = P_.b("mask_publish_logodds", false);
+    mask_decay_half_life_s_ = P_.f("mask_decay_half_life_s", 1.f);
+    mask_decay_prompts_ = P_.list("mask_decay_prompts");
+    if (mask_decay_prompts_.empty()) mask_decay_prompts_ = {"person", "bicycle", "car", "truck"};
     dyn_enabled_ = P_.b("dyn.enabled", false);
     dyn_frame_template_ = P_.s("dyn.frame_template", mask_frame_template_);
     {
@@ -879,6 +882,17 @@ class MappingDoraNode {
       integrate_ms += mask_integrate_ms;
     }
 
+    double mask_decay_ms = 0.0;
+    if (mask_ && mask_decay_half_life_s_ > 0.f && stamp_for_map != 0) {
+      const auto t0 = Clock::now();
+      const double dt = (stamp_for_map - last_decay_ns_) * 1e-9;  // stamps can step back a little; far back = the bag looped
+      if (dt > 0.0 || dt < -1.0) last_decay_ns_ = stamp_for_map;
+      if (dt > 0.0)
+        mask_->decayMarked(std::exp2(-static_cast<float>(std::min(dt, 1.0)) / mask_decay_half_life_s_),
+                           &mapper_->mapper().tsdf_layer());
+      mask_decay_ms = msSince(t0);
+    }
+
     int64_t stamp_ns = stamp_for_map;
     if (stamp_ns == 0) {
       // Nothing new integrated: the map still follows the robot. Same as the ROS node's now():
@@ -947,6 +961,7 @@ class MappingDoraNode {
       job.soft_bev_ms = msSince(t_s);
     }
     job.mask_integrate_ms = mask_integrate_ms;
+    job.mask_decay_ms = mask_decay_ms;
     if (mask_ && !mask_channels_.empty() && job.maps.width > 0) {
       const auto t_m = Clock::now();
       MaskBevParams mp;
@@ -1064,6 +1079,7 @@ class MappingDoraNode {
       mask_prompt_version_ = version;
       mask_channels_ = names;
       resolveMaskReadout();
+      resolveMaskDecay();
     }
     auto cams = m.body["cameras"];
     for (const auto& slot : slot_order_) {
@@ -1612,6 +1628,7 @@ class MappingDoraNode {
     meta->set_float("integrate_ms", job->integrate_ms);
     if (soft_) meta->set_float("soft_integrate_ms", job->soft_integrate_ms);  // part of integrate_ms
     if (mask_) meta->set_float("mask_integrate_ms", job->mask_integrate_ms);  // part of integrate_ms
+    if (mask_) meta->set_float("mask_decay_ms", job->mask_decay_ms);
     meta->set_float("bev_ms", job->bev_ms);
     meta->set_float("inpaint_ms", fin.inpaint_ms);
     meta->set_float("slope_ms", fin.slope_ms);
@@ -1707,6 +1724,21 @@ class MappingDoraNode {
       mask_readout_.region[k] = static_cast<uint8_t>(readout_regions_[k]);
     }
     std::cerr << "[hound_mapping_dora] mask readout: " << mask_readout_.n << " output bits from " << path << "\n";
+  }
+
+  void resolveMaskDecay() {
+    if (mask_decay_half_life_s_ <= 0.f) return;
+    std::string missing;
+    uint64_t bits = 0;
+    for (const auto& p : mask_decay_prompts_) {
+      const auto it = std::find(mask_channels_.begin(), mask_channels_.end(), p);
+      if (it == mask_channels_.end()) missing += " '" + p + "'";
+      else bits |= 1ull << (it - mask_channels_.begin());
+    }
+    mask_->setDecayPrompts(bits);
+    std::cerr << "[hound_mapping_dora] " << (missing.empty() ? "" : "WARN ") << "mask decay: half-life "
+              << mask_decay_half_life_s_ << " s for " << mask_decay_prompts_.size() << " prompts"
+              << (missing.empty() ? "" : "; not active, no decay for:" + missing) << "\n";
   }
 
   /// Source prompt -> channel of the active prompt list; a prompt that is not active gives a 0 bit (warned).
@@ -1862,6 +1894,9 @@ class MappingDoraNode {
   std::unique_ptr<MaskMap> mask_;
   std::vector<std::string> mask_channels_;
   int64_t mask_prompt_version_{-1};
+  float mask_decay_half_life_s_{1.f};  // 0 = off
+  std::vector<std::string> mask_decay_prompts_;
+  int64_t last_decay_ns_{0};
   // one-word readout sidecar (mask_readout_file): output names, source prompts, regions; resolved per prompt list
   std::string mask_readout_file_;
   bool log_contact_{false};
