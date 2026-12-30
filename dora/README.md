@@ -117,6 +117,10 @@ python3 dora/compare_local_maps.py RUN_A RUN_B --max-dt-s 0.0005 --skip-s 3
 The runs write to `hound_mapping_dora_runs/scratch`, which every call overwrites. Only the statistics stay, in `hound_mapping_dora_runs/results/TAG.txt`.
 
 `bag_source.py` is the rosbag-to-dora converter. It sends the messages above in bag-time order at `SPEED` times real time.
+It can also send the composite_sensing inputs: cuVSLAM odometry with twist, IMUs and GPS. They are off by default. The keys are in the header of the file.
+Bags recorded before the camera node fix of 2026-12-29 hold the cuVSLAM twist in the world frame. Set `"vslam_twist_frame": "world"` for them.
+`twist_frame_guard.py` compares the twist with the poses before playing, and stops the run when the flag is wrong.
+`/livox/cloud` in those bags is already deskewed. Do not deskew it again.
 `run_bag_ros.sh` switches off the prior map, the lethal overlay and map saving, and uses the depth topic of the bag.
 `KEEP_MAPS=1` keeps the prior map and the lethal overlay on. The prior load takes about 20-40 s in the node constructor.
 Give `WAIT_S=50` to `run_bag_ros.sh` and `DELAY_S=50` to `run_bag_dora.sh`. If not, the two sides lose different frames in the first seconds.

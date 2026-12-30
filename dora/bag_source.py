@@ -5,9 +5,19 @@
   image_<camera>   camera_frame  rgb uint8 [H,W,3], intrinsics of the color camera_info (only with "color": true; input of dora_yoloe)
   lidar            lidar_scan    points f32 [N,3], time f32 [N] (PointCloud2 fields x, y, z and time, t or timestamp, as the ROS node)
   odometry         odometry      pose f64 [7] = x y z qw qx qy qz
+  vslam_odometry   odometry      cuVSLAM (only with "vslam_topic"): pose, twist f64 [6] = linear, angular in the BODY frame, pose_covariance and
+                                 twist_covariance f64 [36]; covariance[0] = -1: unknown
+  <imu output>     imu           accel f64 [3], gyro f64 [3] as recorded, orientation f64 [4] = qw qx qy qz (one output per "imu_topics" entry)
+  gps              gps_fix       lat, lon (deg), alt (m), status, covariance f64 [9] (only with "gps_topic")
   static_tf        static_tf     all transforms seen so far, re-sent when one changes
   map_clear, save_layer_cake    trigger (empty body) when bag time reaches start + clear_at_s / save_at_s (tests only)
   clock            clock         stamp_ns = bag time reached, CLOCK_HZ times per second of wall time (like ros2 bag play --clock, 40 Hz)
+
+composite_sensing inputs, all off by default:
+  {"vslam_topic": "/visual_slam/tracking/odometry", "vslam_twist_frame": "world",
+   "imu_topics": {"livox_imu": "/livox/imu", "fcu_imu": "/hound_fcu_control/imu"}, "gps_topic": "/hound_fcu_control/gps/fix"}
+vslam_twist_frame: the frame the bag's cuVSLAM twist is in, "body" (default) or "world" (bags from before the camera node fix of
+2026-12-29). "world" is rotated to body here and its covariance marked unknown. twist_frame_guard.py checks the flag before playing.
 
 Stamps are the message header stamps (stamp_ns, exact). Messages leave in bag-time order at `speed` x real time
 (drive it with a dora timer tick). Config: JSON file named by $HOUND_BAG_SOURCE_CONFIG:
@@ -26,10 +36,13 @@ from dora import Node
 from rosbags.highlevel import AnyReader
 
 from perception_models.dora_io import encode
+from twist_frame_guard import check_bag, world_to_body
 
 cfg = json.load(open(os.environ["HOUND_BAG_SOURCE_CONFIG"]))
 CAMS = list(cfg["cameras"])
 LIDAR, ODOM = cfg.get("lidar_topic", "/livox/cloud"), cfg.get("odom_topic", "/ekf/odometry")
+VSLAM, GPS, IMUS = cfg.get("vslam_topic"), cfg.get("gps_topic"), cfg.get("imu_topics", {})
+TWIST_FRAME = cfg.get("vslam_twist_frame", "body")
 SPEED = float(cfg.get("speed", 1.0))
 CLOCK_HZ = float(cfg.get("clock_hz", 40.0))
 BAG_START = None  # bag start time (ns), set when the reader opens
@@ -95,8 +108,21 @@ def apply_delta(ns, pts, tm):
     return pts, tm
 
 
+def covariance(c):
+    c = np.array(c, np.float64)
+    if not c.any():
+        c[0] = -1.0  # never filled in: unknown, not perfect
+    return c
+
+
 def build_stream():
     topics = {LIDAR: "lidar", ODOM: "odom", "/tf_static": "tf"}
+    if VSLAM:
+        topics[VSLAM] = "vslam"
+    if GPS:
+        topics[GPS] = "gps"
+    for out_id, topic in IMUS.items():
+        topics[topic] = ("imu", out_id)
     for c in CAMS:
         topics[f"/{c}/depth/image_rect_raw"] = ("depth", c)
         topics[f"/{c}/depth/camera_info"] = ("info", c)
@@ -119,6 +145,8 @@ def build_stream():
 
 
 node = Node()
+if VSLAM:
+    check_bag(cfg["bag"], VSLAM, TWIST_FRAME)  # raises when the flag does not match the bag
 stream, nxt = build_stream(), None
 infos, cinfos, tfs = {}, {}, {}
 t_bag0, t_wall0, sent, done = None, None, {}, False
@@ -136,6 +164,25 @@ def emit(kind, m):
         p, q = m.pose.pose.position, m.pose.pose.orientation
         send("odometry", "odometry", {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id,
                                       "pose": np.array([p.x, p.y, p.z, q.w, q.x, q.y, q.z], np.float64)})
+    elif kind == "vslam":
+        p, q, v, w = m.pose.pose.position, m.pose.pose.orientation, m.twist.twist.linear, m.twist.twist.angular
+        lin, twist_cov = np.array([v.x, v.y, v.z], np.float64), covariance(m.twist.covariance)
+        if TWIST_FRAME == "world":
+            lin = world_to_body(np.array([[q.x, q.y, q.z, q.w]]), lin[None])[0]
+            twist_cov = covariance(np.zeros(36))
+        send("vslam_odometry", "odometry", {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id,
+                                            "child_frame_id": m.child_frame_id, "pose": np.array([p.x, p.y, p.z, q.w, q.x, q.y, q.z], np.float64),
+                                            "pose_covariance": covariance(m.pose.covariance), "twist": np.array([*lin, w.x, w.y, w.z], np.float64),
+                                            "twist_covariance": twist_cov})
+    elif kind == "gps":
+        send("gps", "gps_fix", {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id,
+                                "lat": float(m.latitude), "lon": float(m.longitude), "alt": float(m.altitude), "status": int(m.status.status),
+                                "covariance": np.array(m.position_covariance, np.float64)})
+    elif kind[0] == "imu":
+        a, g, q = m.linear_acceleration, m.angular_velocity, m.orientation
+        send(kind[1], "imu", {"stamp": stamp_ns(m.header) * 1e-9, "stamp_ns": stamp_ns(m.header), "frame_id": m.header.frame_id,
+                              "accel": np.array([a.x, a.y, a.z], np.float64), "gyro": np.array([g.x, g.y, g.z], np.float64),
+                              "orientation": np.array([q.w, q.x, q.y, q.z], np.float64)})
     elif kind == "lidar":
         pts, tm = cloud(m)
         if DELTA is not None:
