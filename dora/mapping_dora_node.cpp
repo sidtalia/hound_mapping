@@ -965,7 +965,7 @@ class MappingDoraNode {
         job.mask_word.resize(n);
         mask_->toBevWord(mp, c, mask_readout_, reinterpret_cast<const float*>(job.maps.elevation.data),
                          job.maps.observed.data, job.mask_word.data(), job.mask_weight.data(),
-                         prior_columns_ && prior_bits_ && prior_columns_->usable() ? prior_columns_.get() : nullptr);
+                         prior_columns_ && prior_bits_ && prior_columns_->enabled() ? prior_columns_.get() : nullptr);
         job.mask_outputs = readout_names_;
       } else {
         job.mask_floor.resize(n);
@@ -1169,7 +1169,6 @@ class MappingDoraNode {
   //   prior_columns_path: store dir ('' = off). Its pose comes from the map_odom input. prior_columns_xyz_yaw: a fixed
   //   T_odom_prior [tx, ty, tz, yaw] until the first map_odom (p_odom = R(yaw) p_prior + t; prior frame x = E - E0,
   //   y = N - N0, z absolute). prior_max_age_s: without a newer map_odom for this long the prior is off.
-  //   prior_min_agree: least share of live floors that must agree with the prior before it fills cells.
   //   prior_sigma_xy_m / prior_sigma_z_m: transform error; prior_live_sigma_m: live floor height std;
   //   prior_gate_k: Kalman gate in sigmas.
   /// Before each BEV: the prior's pose at the robot from the newest map_odom, or the prior off while there is none.
@@ -1205,7 +1204,6 @@ class MappingDoraNode {
       prior_fixed_ = true;
     }
     prior_max_age_s_ = P.num("prior_max_age_s", 2.0);
-    prior_columns_->min_agree = P.f("prior_min_agree", prior_columns_->min_agree);
     prior_columns_->setTransform(static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2]),
                                  static_cast<float>(t[3]));
     prior_columns_->setSigmas(P.f("prior_sigma_xy_m", 0.3f), P.f("prior_sigma_z_m", 0.1f),

@@ -118,12 +118,6 @@ class PriorColumnsGpu {
   long long nRanges() const { return n_ranges_; }
   /// Counters of the last BEV call (filled by tsdf_color_to_bev), as PriorColumnsDev::counters.
   uint32_t last[4]{0, 0, 0, 0};
-  /// Share of the live floors that agree with the prior (fused). A lost PF still sends a map_odom and calls it tracking;
-  /// on bag 0830 the share was 0.81-0.98 with a good pose and mostly below 0.6 with a lost one. Below min_agree the prior
-  /// fills nothing. shortcut: height only, a wrong x-y on flat ground passes; compare walls too if that ever matters.
-  float agree() const { return last[3] ? static_cast<float>(last[1]) / static_cast<float>(last[3]) : 0.f; }
-  bool usable() const { return enabled() && agree() >= min_agree; }
-  float min_agree{0.75f};
   /// Floor-height 1-sigma (m) of the last BEV call, row-major H*W; NaN where no floor (filled by tsdf_color_to_bev).
   std::vector<float> last_sigma;
 

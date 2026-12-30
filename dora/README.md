@@ -11,7 +11,7 @@ The prior BEV (`prior_layer_cake_path`, `prior_fill_enabled`, `prior_xyz_yaw`) a
 
 - **Position**: input `map_odom` from the mesh PF, new for every map. `composite_sensing/dora/dataflow.py` connects it. The PF's mesh, the store and the lethal overlay must be in one frame: make the mesh with `utilities/tools/store_mesh.py`, then its `.traversable` file with composite_sensing's `make_traversable`.
 - **No position, no prior**: before the first `map_odom`, and when the newest is older than `prior_max_age_s` (2 s), the map is live only. The log says `prior columns on` / `off`.
-- **A wrong position fills nothing**: at least `prior_min_agree` (0.75) of the live floor must agree with the prior in height. A lost PF still sends positions, so this check is in the mapper. It does not see a shift on flat ground.
+- **A lost PF**: the PF decides that itself and sends no `map_odom` until it has found its place again. The mapper does not check the position.
 - `prior_columns_xyz_yaw` is a fixed position, for tests without a PF. The first `map_odom` replaces it.
 
 ## Messages

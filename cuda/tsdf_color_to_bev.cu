@@ -837,16 +837,8 @@ void tsdf_color_to_bev(
   checkCuda(cudaGetLastError(), "finalize_from_bits_kernel");
   };
   finalize(0);   // live bits only
-  auto read_counters = [&]() {
-    checkCuda(cudaMemcpyAsync(pcol->last, pcd.counters, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cuda_stream),
-              "D2H prior counters");
-  };
+  // prior columns: fill the cells live left without a floor, run the floor rule on those
   if (pcd.enabled) {
-    read_counters();
-    cuda_stream.synchronize();
-  }
-  // prior columns: fill the cells live left without a floor, run the floor rule on those; only while live agrees with it
-  if (pcd.enabled && pcol->usable()) {
     prior_columns_fill_kernel<<<b2, t2, 0, cuda_stream>>>(
         pcd, params.origin_x, params.origin_y, params.resolution, params.width, params.height, params.z_max, step,
         nz, n_words, workspace->occ_bits_d, workspace->free_bits_d, workspace->obs_d);
@@ -854,7 +846,8 @@ void tsdf_color_to_bev(
     finalize(1);
   }
   if (pcd.enabled) {
-    read_counters();
+    checkCuda(cudaMemcpyAsync(pcol->last, pcd.counters, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cuda_stream),
+              "D2H prior counters");
     pcol->last_sigma.resize(static_cast<size_t>(n));
     checkCuda(cudaMemcpyAsync(pcol->last_sigma.data(), pcd.cell_sigma, static_cast<size_t>(n) * sizeof(float),
                               cudaMemcpyDeviceToHost, cuda_stream),
