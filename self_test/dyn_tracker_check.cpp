@@ -43,7 +43,7 @@ int main() {
   auto car = [](double t) { return Eigen::Vector3d(9 - 0.0 * t, -4 + 2.0 * t, M_PI / 2); };
   const double dt = 0.1;
   int n_scans = 0;
-  double err_p = 0, err_c = 0;
+  double err_p = 0, err_c = 0, max_dt = 0;
   int n_err = 0;
   for (int s = 0; s < 40; ++s) {
     const double t = s * dt;
@@ -85,10 +85,10 @@ int main() {
     for (int k = 0; k < 2000; ++k) pts.emplace_back(-10 + 20 * (k % 50) / 50.0, -10 + 20 * (k / 50) / 40.0, 0.01);  // ground
     trk.drain(t + 0.07);
     trk.addMask(std::move(m));
-    trk.addScan(static_cast<int64_t>((t - 0.05) * 1e9), pts, Eigen::Vector3d(0, 0, 0.3), 0.0, static_cast<int>(pts.size()));
+    trk.addScan(static_cast<int64_t>((t + 0.05) * 1e9), pts, Eigen::Vector3d(0, 0, 0.3), 0.0, static_cast<int>(pts.size()));
     for (const auto& r : trk.drain(t + 0.05)) {
       ++n_scans;
-      const double tm = r.stamp_ns * 1e-9 + 0.05;
+      const double tm = r.stamp_ns * 1e-9 - 0.05;
       if (std::getenv("DYN_DEBUG")) {
         for (const auto& d : r.dets) if (d.cls == 0) std::printf("  t %.2f det %.2f %.2f n %d gate %d | gt %.2f %.2f\n", tm, d.xy.x(), d.xy.y(), d.n, d.gate, person(tm).x(), person(tm).y());
         for (const auto& tr : trk.tracks()) if (tr.cls == 0) std::printf("  t %.2f track %d conf %d x %.2f %.2f yaw %.2f v %.2f w %.2f hits %d\n", tm, tr.id, tr.confirmed, tr.x(0), tr.x(1), tr.x(2), tr.x(3), tr.x(4), tr.hits);
@@ -98,6 +98,7 @@ int main() {
         const Eigen::Vector3d g = tr.cls == 0 ? person(tm) : car(tm);
         (tr.cls == 0 ? err_p : err_c) += (tr.x.head<2>() - g.head<2>()).norm();
         n_err += tr.cls == 0;
+        max_dt = std::max(max_dt, std::abs(tr.t - tm));
       }
     }
   }
@@ -110,6 +111,7 @@ int main() {
   check(n_scans >= 35, "scans processed");
   check(np == 1 && nc == 1, "one confirmed track each");
   check(n_err > 20 && err_p / n_err < 0.25, "person mean position error < 0.25 m");
+  check(max_dt < 0.01, "tracks carry the time the objects were seen");  // 0.1 s off = 0.2 m at 2 m/s
   for (const auto& tr : trk.tracks()) {
     if (tr.cls == 0) check(std::abs(tr.x(3) - 1.3) < 0.3, "person speed ~1.3 m/s");
     if (tr.cls == 2) check(std::abs(tr.x(3) - 2.0) < 0.4 && std::abs(std::remainder(tr.x(2) - M_PI / 2, 2 * M_PI)) < 0.3, "car speed 2 m/s, heading +y");

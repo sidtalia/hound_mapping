@@ -109,7 +109,7 @@ class DynTracker {
   bool groundDue(double stamp_s) const { return stamp_s - ground_t_ >= c_.ground_every_s; }
   bool hasGround() const { return !ground_.empty(); }
   void addMask(DynMask&& m);
-  /// Points already in odom; transform_ms is the owner's transform time (reported in the timing).
+  /// stamp_ns: the END of the 0.1 s scan. Points already in odom; transform_ms is the owner's transform time (reported in the timing).
   void addScan(int64_t stamp_ns, const std::vector<Eigen::Vector3f>& P_odom, const Eigen::Vector3d& sensor_origin,
                double transform_ms, int n_points);
   struct Result {

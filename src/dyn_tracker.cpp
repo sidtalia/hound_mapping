@@ -150,12 +150,12 @@ void DynTracker::addMask(DynMask&& m) {
 void DynTracker::addScan(int64_t stamp_ns, const std::vector<Eigen::Vector3f>& P, const Eigen::Vector3d& so,
                          double transform_ms, int n_points) {
   const double ts = static_cast<double>(stamp_ns) * 1e-9;
-  now_ = std::max(now_, ts + 0.1);
+  now_ = std::max(now_, ts);
   if (ground_.empty()) return;
   const auto t0 = Clock::now();
   Scan s;
   s.stamp_ns = stamp_ns;
-  s.t_mid = ts + 0.05;
+  s.t_mid = ts - 0.05;  // the stamp is the scan's end; an object was seen 0.05 s before it on average
   s.so = so;
   s.P.reserve(P.size() / 3);
   for (const auto& p : P) {

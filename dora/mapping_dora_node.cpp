@@ -604,8 +604,6 @@ class MappingDoraNode {
         }
         T_base_cache_.clear();
       }
-      if (lethal_mask_loaded_ && applyLethalOverlayPose())  // like the ROS node's onTfStatic
-        finish_extractor_->setLethalOverlay(lethal_overlay_.get());
     } else if (id == "map_odom") {
       const Eigen::Isometry3d T = isometryFromPose(msg.body["pose"].nd().as<double>());
       std::lock_guard<std::mutex> lock(tf_mu_);
@@ -1504,19 +1502,12 @@ class MappingDoraNode {
     const dm::Nd P = m.body["points"].nd();
     const float* p = P.as<float>();
     const size_t n = P.shape.empty() ? 0 : static_cast<size_t>(P.shape[0]);
-    const float* tm = m.body.has("time") ? m.body["time"].nd().as<float>() : nullptr;
-    constexpr int kBins = 5;  // per-point pose: the scan's 0.1 s in 5 bins
-    Eigen::Isometry3f Tb[kBins];
-    Eigen::Isometry3d Tmid;
-    for (int b = 0; b < kBins; ++b) {
-      Eigen::Isometry3d T;
-      if (!poseOf(frame, ns + static_cast<int64_t>((b + 0.5) * 0.1 / kBins * 1e9), &T)) {
-        warnThrottled("dyn: no pose for " + frame);
-        return;
-      }
-      Tb[b] = T.cast<float>();
-      if (b == kBins / 2) Tmid = T;
+    Eigen::Isometry3d T;  // one pose: the lidar node moved all points to the scan's end, which is its stamp
+    if (!poseOf(frame, ns, &T)) {
+      warnThrottled("dyn: no pose for " + frame);
+      return;
     }
+    const Eigen::Isometry3f Tf = T.cast<float>();
     const DynConfig& c = dyn_->config();
     pts->clear();
     pts->reserve(n);
@@ -1524,11 +1515,10 @@ class MappingDoraNode {
       const Eigen::Vector3f q(p[3 * i], p[3 * i + 1], p[3 * i + 2]);
       const float r = q.norm();
       if (!(r > c.min_range_m && r < c.max_range_m)) continue;
-      const int b = tm ? std::clamp(static_cast<int>(tm[i] / 0.1f * kBins), 0, kBins - 1) : kBins / 2;
-      pts->push_back(Tb[b] * q);
+      pts->push_back(Tf * q);
     }
-    *now = std::max(*now, static_cast<double>(ns) * 1e-9 + 0.1);
-    dyn_->addScan(ns, *pts, Tmid.translation(), msSince(t0), static_cast<int>(n));
+    *now = std::max(*now, static_cast<double>(ns) * 1e-9);
+    dyn_->addScan(ns, *pts, T.translation(), msSince(t0), static_cast<int>(n));
   }
 
   struct DynGround {
@@ -1608,6 +1598,27 @@ class MappingDoraNode {
     out->dropped = dyn_dropped_;
     dyn_ms_ = dyn_max_ms_ = 0.0;
     dyn_scans_ = dyn_dropped_ = 0;
+  }
+
+  /// What the operator must know: without a pose in the map the no-go zones and the prior map are not used. "" = all fine.
+  std::string mapWarning(int64_t stamp_ns) {
+    std::string out;
+    if (!lethal_map_path_.empty() && !lethal_mask_loaded_) {
+      out = "NO-GO ZONES OFF: cannot read " + lethal_map_path_;
+    } else if (lethal_mask_loaded_ && !lethal_overlay_frame_.empty() && lethal_overlay_frame_ != global_frame_) {
+      int64_t ns;
+      {
+        std::lock_guard<std::mutex> lock(tf_mu_);
+        ns = map_odom_ns_;
+      }
+      if (!lethal_overlay_->enabled) {
+        out = "NO-GO ZONES OFF: no position in the map yet (particle filter)";
+      } else if (const double age = static_cast<double>(stamp_ns - ns) * 1e-9; ns && age > prior_max_age_s_) {
+        out = "no-go zones placed with a map position " + std::to_string(static_cast<int>(age)) + " s old (particle filter)";
+      }
+    }
+    if (prior_columns_ && !prior_on_) out += std::string(out.empty() ? "" : "; ") + "prior map off: no recent position in the map";
+    return out;
   }
 
   void publish(Job* job) {
@@ -1692,8 +1703,10 @@ class MappingDoraNode {
     times.add("loop 2", msSince(t0));
     if (const auto now = Clock::now(); now - last_health_ > std::chrono::milliseconds(500)) {
       last_health_ = now;
+      const std::string warning = mapWarning(job->stamp_ns);
       node_.send("health", dm::encode("diagnostics", {{"stamp_ns", dm::arr_i64(job->stamp_ns)},
-                                                      {"status", dm::arr_list({dm::arr_status("mapping", 0, "ok", times.values())})}}));
+                                                      {"status", dm::arr_list({dm::arr_status("mapping", warning.empty() ? 0 : 1,
+                                                                                              warning.empty() ? "ok" : warning, times.values())})}}));
     }
     if (++n_published_ % 50 == 1) std::cerr << "[hound_mapping_dora] local_map #" << n_published_ << " " << w << "x" << h << "\n";
   }
@@ -1830,7 +1843,8 @@ class MappingDoraNode {
   std::unique_ptr<PriorBevGpu> prior_bev_;
   std::unique_ptr<PriorColumnsGpu> prior_columns_;
   bool prior_bits_{false};
-  bool prior_fixed_{false}, prior_on_{false};
+  bool prior_fixed_{false};
+  std::atomic<bool> prior_on_{false};  // the mapping thread writes it, the publish thread reports it
   double prior_max_age_s_{2.0};
   Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();   // with map_odom_ns_ (0 = none yet): under tf_mu_
   int64_t map_odom_ns_{0};
