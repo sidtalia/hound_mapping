@@ -1,4 +1,4 @@
-// C++ port of dora/dyn_track.py (see include/hound_mapping/dyn_tracker.hpp).
+// See include/hound_mapping/dyn_tracker.hpp.
 #include "hound_mapping/dyn_tracker.hpp"
 
 #include <Eigen/Eigenvalues>

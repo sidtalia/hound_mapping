@@ -55,7 +55,7 @@ if [ "${VIEW:-0}" = 1 ] && [ "${MASK:-0}" != 1 ]; then
   sed -E -e "s#^( *layer_cake_path:).*#\\1 ''#" "$PARAMS_B" > "$OUT/params_b.yaml"   # never save over the real map
 fi
 sed -e "s#__SOURCE__#$HM/dora/bag_source.py#" -e "s#__NODE__#$NODE#" -e "s#__SINK__#$HM/dora/local_map_sink.py#" -e "s#__VIEWER__#$VIEWER#" -e "s#__PARAMS_A__#$OUT/params.yaml#" -e "s#__PARAMS_B__#$OUT/params_b.yaml#" -e "s#__PLAYER__#$HM/dora/mask_bits_player.py#" -e "s#__YOLOE__#$PYTHONPATH_DORA_IO/scripts/dora_yoloe#" "$FLOW" > "$OUT/dataflow.yml"
-# Never save over the real map: layer_cake_path is LAYER_CAKE_PATH (empty by default = saving off), as in run_bag_ros.sh.
+# Never save over the real map: layer_cake_path is LAYER_CAKE_PATH (empty by default = saving off).
 sed -E -e "s#^( *layer_cake_path:).*#\\1 '${LAYER_CAKE_PATH:-}'#" "$PARAMS" > "$OUT/params.yaml"
 [ "${SOFT:-0}" = 1 ] && [ "${SOFT_MAPPER:-1}" = 1 ] && sed -i -E "s#^( *)ros__parameters:#&\\n\\1  use_soft_maps: true#" "$OUT/params.yaml"
 [ "${MASK:-0}" = 1 ] && sed -i -E "s#^( *)ros__parameters:#&\\n\\1  use_mask_maps: true#" "$OUT/params.yaml"

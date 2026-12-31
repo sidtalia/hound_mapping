@@ -1,6 +1,5 @@
 // Dynamic agents (person, bicycle, car, truck): lidar detections from the YOLOE instance word, CTRV EKF tracks and a
-// dynamic layer on the local-map grid. CPU only (Eigen); no dora, no nvblox. C++ port of dora/dyn_track.py (the
-// reference: same steps and defaults; see its docstring for the reasoning behind each step).
+// dynamic layer on the local-map grid. CPU only (Eigen); no dora, no nvblox.
 //
 // The owner (hound_mapping_dora's dyn thread) transforms each lidar scan to odom and gives the tracker:
 //   setGround  local-map elevation (row = y) -> ground grid (min filter over ground_window_m) + the elevation itself
@@ -10,6 +9,9 @@
 //   drain      processes the ready scans: mask detections, association (Hungarian, Mahalanobis), gate detections for
 //              confirmed tracks the masks missed (points inside the predicted footprint, minus what the static map
 //              explains), track lifecycle
+//              Why gate detections: a track keeps updating outside the cameras' view, up to gate_only_max_s after its last
+//              mask detection. Why wait for the masks: the newest one at scan time is often 0.2 s old, too stale for a
+//              walking person. Why the nearest range cluster per instance: masks bleed onto the background.
 //   rasterize  confirmed tracks on a grid: 255 = footprint at t, lower = predicted footprint over horizon_s
 #pragma once
 

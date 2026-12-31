@@ -60,9 +60,6 @@ HallPass data (UW internal drawings) stays within UW: never commit it, publish i
 | prior export | `export_prior.py` (one grid in a Jetson map frame) |
 | prior tiles | `prior_tiles.py` build / query / info / compare |
 | column store | `prior_store.py` (tile set + OSM -> store), `osm_semantics.py` (OSM floor classes vs live), `store_semantics.py` (store floor classes vs live) |
-| fusion prototypes | `prior_kf_proto.py` (Kalman elevation update), `prior_sem_proto.py` (grass / paved posterior), `kf_bootstrap.py` |
-
-The fusion prototypes are offline Python references for the on-robot fusion, which belongs in the mapper itself.
 
 ## Check
 

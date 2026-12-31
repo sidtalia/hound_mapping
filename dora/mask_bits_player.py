@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dora node: replays recorded mask_bits (mask_bits_recorder.py, or hound_mujoco tools/dyn_inject.py output) in place of
+"""dora node: replays recorded mask_bits (NNNNNN.npz files, for example from hound_mujoco tools/dyn_inject.py) in place of
 dora_yoloe, timed by the bag clock.
 
 Input  clock      bag_source clock (stamp_ns = bag time reached).
