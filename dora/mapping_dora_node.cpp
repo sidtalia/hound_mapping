@@ -1037,6 +1037,7 @@ class MappingDoraNode {
       for (size_t i = 0; i < cams.list_size(); ++i) {
         auto c = cams.at(i);
         if (c["name"].str() != slot->name) continue;
+        if (blank(c)) break;
         if (!c.has("K")) {
           warnThrottled("soft_maps camera " + slot->name + " has no K");
           break;
@@ -1074,6 +1075,9 @@ class MappingDoraNode {
     }
   }
 
+  /// The camera gives no images (camera_frame "valid"): use nothing of this entry.
+  static bool blank(const dm::View& camera) { return camera.has("valid") && !camera["valid"].boolean(); }
+
   /// One mask_bits message: each camera of camera_names (in that order) updates the mask layer once per stamp.
   void integrateMaskBits(const dm::Message& m, int64_t* stamp_for_map) {
     std::vector<std::string> names;
@@ -1099,6 +1103,7 @@ class MappingDoraNode {
       for (size_t i = 0; i < cams.list_size(); ++i) {
         auto c = cams.at(i);
         if (c["name"].str() != slot->name) continue;
+        if (blank(c)) break;
         if (!c.has("K")) {
           warnThrottled("mask_bits camera " + slot->name + " has no K");
           break;
@@ -1473,6 +1478,10 @@ class MappingDoraNode {
     auto cams = m.body["cameras"];
     for (size_t i = 0; i < cams.list_size(); ++i) {
       auto c = cams.at(i);
+      if (blank(c)) {
+        dyn_->dropCamera(c["name"].str());
+        continue;
+      }
       if (!c.has("inst") || !c.has("K")) continue;
       DynMask d;
       d.camera = c["name"].str();

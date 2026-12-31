@@ -125,6 +125,18 @@ int main() {
   const Eigen::Vector3d g1 = person(tq + 1.0);
   const int jx = static_cast<int>((g1.x() - ox) / res), jy = static_cast<int>((g1.y() - oy) / res);
   check(occ[jy * W + jx] > 0 && occ[jy * W + jx] < 255, "dynamic layer: predicted footprint 1 s ahead");
+  auto mask = [&](const char* camera, double stamp) {
+    DynMask m;
+    m.camera = camera, m.stamp = stamp, m.H = 90, m.W = 160, m.K = K, m.T_odom_cam = T_odom_cam;
+    m.inst.assign(90 * 160, 0);
+    m.cls_of_prompt.fill(-1);
+    trk.addMask(std::move(m));
+  };
+  mask("cam", 4.0), mask("cam2", 3.0);
+  trk.addScan(4050000000, {}, Eigen::Vector3d(0, 0, 0.3), 0.0, 0);
+  check(trk.drain(4.05).empty(), "a scan waits for a camera that is late");
+  trk.dropCamera("cam2");
+  check(trk.drain(4.05).size() == 1, "a scan does not wait for a dropped camera");
   std::printf(fails ? "DYN_TRACKER_CHECK_FAIL\n" : "DYN_TRACKER_CHECK_OK\n");
   return fails ? 1 : 0;
 }
