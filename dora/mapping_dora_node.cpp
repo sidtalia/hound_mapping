@@ -39,6 +39,7 @@
 //                      {"id": i4[T], "cls": i1[T], "confirmed": u1[T], "state": f4[T,5] (x y yaw v omega at the map
 //                      stamp, odom), "pos_sigma": f4[T], "size": f4[T,3], "z": f4[T] (ground), "height": f4[T]};
 //                      timings dyn_* in the metadata
+//   health           -> twice a second: "diagnostics" with p50 and p95 of every step (timings.hpp)
 //
 // Config: YAML file from $HOUND_MAPPING_CONFIG (or argv[1]); flat or nested keys, same names as the ROS node's
 // parameters ("ros2 param dump" output works as is). Not ported yet: color and people-mask integration, debug
@@ -70,6 +71,7 @@
 #include <opencv2/core.hpp>
 
 #include "dora_msg.hpp"
+#include "timings.hpp"
 #include "hound_mapping/dyn_tracker.hpp"
 #include "hound_mapping/elevation_cost.hpp"
 #include "hound_mapping/lethal_overlay_gpu.hpp"
@@ -505,7 +507,7 @@ class MappingDoraNode {
     camera_names_ = P_.list("camera_names");
     mapper_rate_hz_ = P_.num("mapper_rate_hz", 20.0);
     if (mapper_rate_hz_ <= 0.0) mapper_rate_hz_ = P_.num("publish_map_rate_hz", 20.0);
-    clear_rate_hz_ = P_.num("map_clear_rate_hz", 20.0);
+    clear_rate_hz_ = P_.num("map_clear_rate_hz", 1.0);  // each clear checks every block: 10 to 25 ms
     tf_fallback_to_latest_ = P_.b("tf_fallback_to_latest", true);
     layer_cake_path_ = P_.s("layer_cake_path", "");
 
@@ -846,7 +848,9 @@ class MappingDoraNode {
           }
           mapper_->applyTsdfSettings(lidar_integ_, true);
           if (lidar_footprint_) {
+            const auto t_image = Clock::now();
             lidarFootprintDepthImage(cloud, lidar_, voxel_size_, &lidar_fp_image_, &lidar_fp_keys_, *lidar_stream_);
+            Timings::get().add("loop 1: lidar image", msSince(t_image));
             mapper_->mapper().integrateDepth(lidar_fp_image_, T_L_S, lidar_);
           } else {
             mapper_->integrateLidar(cloud, T_L_S, lidar_, do_mc, T_end, duration);
@@ -854,6 +858,7 @@ class MappingDoraNode {
           lidar_held_ = std::move(held);
           lidar_held_T_L_S_ = T_L_S;
           if (stamp_for_map == 0) stamp_for_map = ns;
+          Timings::get().add("loop 1: lidar into the 3D map, with its image", msSince(t0));
           std::lock_guard<std::mutex> lock(inbox_mu_);
           if (pending_lidar_ == lidar_msg) pending_lidar_.reset();
         }
@@ -879,6 +884,7 @@ class MappingDoraNode {
       const auto t0 = Clock::now();
       integrateMaskBits(*mask_msg, &stamp_for_map);
       mask_integrate_ms = msSince(t0);
+      Timings::get().add("loop 1: prompts into the 3D map", mask_integrate_ms);
       integrate_ms += mask_integrate_ms;
     }
 
@@ -891,6 +897,7 @@ class MappingDoraNode {
         mask_->decayMarked(std::exp2(-static_cast<float>(std::min(dt, 1.0)) / mask_decay_half_life_s_),
                            &mapper_->mapper().tsdf_layer());
       mask_decay_ms = msSince(t0);
+      Timings::get().add("loop 1: fade people and vehicles", mask_decay_ms);
     }
 
     int64_t stamp_ns = stamp_for_map;
@@ -905,16 +912,22 @@ class MappingDoraNode {
     nvblox::Transform T_L_clear;
     if (!lookupTf(clearing_frame_, stamp_ns, &T_L_clear)) return;
     if (rateOk(&last_clear_ns_, clear_rate_hz_, stamp_ns)) {
+      const Timed timed("loop 1: clear far blocks, on the maps that clear");
       mapper_->clearOutsideRadius(T_L_clear.translation());
       if (soft_) soft_->clearOutsideRadius(T_L_clear.translation(), map_clearing_radius_m_);
       if (mask_) mask_->clearOutsideRadius(T_L_clear.translation(), map_clearing_radius_m_);
     }
 
-    if (prior_columns_) placePriorColumns(stamp_ns, T_L_clear.translation().cast<double>());
+    if (prior_columns_) {
+      const Timed timed("loop 1: place the prior map");
+      placePriorColumns(stamp_ns, T_L_clear.translation().cast<double>());
+    }
+    const auto t_heights = Clock::now();
     ExtractTiming bev_timing;
     Job job;
     job.maps = extractor_->extractBev(mapper_->mapper().tsdf_layer(), mapper_->mapper().color_layer(),
                                       T_L_clear.translation(), T_L_clear.translation().z(), &bev_timing);
+    Timings::get().add("loop 1: heights from above", msSince(t_heights));
     job.stamp_ns = stamp_ns;
     job.clearing_z = T_L_clear.translation().z();
     if (log_contact_ && job.maps.width > 0 && rateOk(&last_contact_log_ns_, 0.1, stamp_ns)) {
@@ -992,8 +1005,10 @@ class MappingDoraNode {
       }
       job.mask_channels = mask_channels_;
       job.mask_bev_ms = msSince(t_m);
+      Timings::get().add("loop 1: prompts from above", job.mask_bev_ms);
     }
     job.loop1_ms = msSince(t_all);
+    Timings::get().add("loop 1", job.loop1_ms);
     {
       std::lock_guard<std::mutex> lock(pub_mu_);
       pending_job_ = std::move(job);  // latest-only: a stale BEV is dropped if the finish step is behind
@@ -1438,6 +1453,10 @@ class MappingDoraNode {
         std::lock_guard<std::mutex> l(dyn_stat_mu_);
         for (const auto& r : res) {
           const double ms = r.tim.transform_ms + r.tim.ground_ms + r.tim.process_ms;
+          auto& times = Timings::get();
+          times.add("objects", ms);
+          times.add("objects: find", r.tim.transform_ms + r.tim.ground_ms + r.tim.mask_ms);
+          times.add("objects: match and track", r.tim.process_ms - r.tim.mask_ms);
           dyn_ms_ += ms, dyn_total_ms_ += ms;
           dyn_max_ms_ = std::max(dyn_max_ms_, ms), dyn_total_max_ms_ = std::max(dyn_total_max_ms_, ms);
           ++dyn_scans_, ++dyn_total_scans_;
@@ -1664,8 +1683,18 @@ class MappingDoraNode {
       meta->set_float("ho_eval_ms", h.eval_ms);
     }
     node_.send("local_map", msg, std::move(meta));
+    auto& times = Timings::get();
+    times.add("loop 2: fill holes", fin.inpaint_ms);
+    times.add("loop 2: slope, cost and no-go zones", fin.slope_ms);
+    if (dyn_) times.add("loop 2: draw and predict objects", dyn_side.raster_ms);
     if (!job->soft_channels.empty()) sendFeatureMap(*job, origin);
     if (!job->mask_channels.empty()) sendMaskMap(*job, origin);
+    times.add("loop 2", msSince(t0));
+    if (const auto now = Clock::now(); now - last_health_ > std::chrono::milliseconds(500)) {
+      last_health_ = now;
+      node_.send("health", dm::encode("diagnostics", {{"stamp_ns", dm::arr_i64(job->stamp_ns)},
+                                                      {"status", dm::arr_list({dm::arr_status("mapping", 0, "ok", times.values())})}}));
+    }
     if (++n_published_ % 50 == 1) std::cerr << "[hound_mapping_dora] local_map #" << n_published_ << " " << w << "x" << h << "\n";
   }
 
@@ -1816,7 +1845,7 @@ class MappingDoraNode {
 
   std::string global_frame_, base_frame_, clearing_frame_, layer_cake_path_;
   float voxel_size_{0.05f}, elevation_resolution_m_{0.05f}, map_clearing_radius_m_{32.f}, local_map_size_m_{0.f};
-  double depth_ignore_bottom_fraction_{0.0}, mapper_rate_hz_{20.0}, clear_rate_hz_{20.0};
+  double depth_ignore_bottom_fraction_{0.0}, mapper_rate_hz_{20.0}, clear_rate_hz_{1.0};
   bool tf_fallback_to_latest_{true}, use_lidar_{true}, lidar_mc_{false};
   int lidar_w_{360}, lidar_h_{90};
   bool lidar_footprint_{true};
@@ -1915,6 +1944,7 @@ class MappingDoraNode {
   std::optional<Job> pending_job_;
   std::thread worker_, publisher_;
   int64_t last_clear_ns_{0};
+  Clock::time_point last_health_{};
   std::atomic<int64_t> last_odom_ns_{0};
   std::atomic<int64_t> clock_ns_{0};
   size_t n_published_{0};

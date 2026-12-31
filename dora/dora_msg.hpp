@@ -166,6 +166,20 @@ inline ArrPtr arr_nd(const void* data, size_t nbytes, const std::vector<int64_t>
                      {"dtype", arr_str(dtype)}});
 }
 
+inline ArrPtr arr_list(const std::vector<ArrPtr>& items) {
+  std::vector<Field> f;
+  for (size_t i = 0; i < items.size(); ++i) f.push_back({"i" + std::to_string(i), items[i]});
+  return arr_struct({{"__list__", arr_bool(true)},
+                     {"items", f.empty() ? std::make_shared<arrow::NullArray>(1) : arr_struct(f)}});
+}
+/// One entry of the "status" list of a "diagnostics" message; level 0 ok, 1 warning, 2 error (as in ROS).
+inline ArrPtr arr_status(const std::string& name, int level, const std::string& message,
+                         const std::vector<std::pair<std::string, std::string>>& values) {
+  std::vector<ArrPtr> kv;
+  for (const auto& [key, value] : values) kv.push_back(arr_struct({{"key", arr_str(key)}, {"value", arr_str(value)}}));
+  return arr_struct({{"name", arr_str(name)}, {"level", arr_i64(level)}, {"message", arr_str(message)}, {"values", arr_list(kv)}});
+}
+
 inline ArrPtr encode(const std::string& type, const std::vector<Field>& body) {
   return arr_struct({{"_type", arr_str(type)}, {"_v", arr_i64(1)}, {"body", arr_struct(body)}});
 }
